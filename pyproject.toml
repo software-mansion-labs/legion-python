@@ -1,0 +1,68 @@
+[project]
+name = "evoca"
+version = "0.1.0"
+description = "A Python runtime for AI agents that live inside your application and get things done by writing code"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Software Mansion" }]
+requires-python = ">=3.11"
+keywords = ["agents", "llm", "mcp", "sandbox"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic-monty>=1.5.0",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=3.48.0"]
+mcp = ["mcp>=2.3.0"]
+postgres = ["asyncpg>=0.32.0"]
+
+[project.urls]
+Homepage = "https://swmansion.com/"
+Legion = "https://github.com/software-mansion/legion"
+
+[build-system]
+requires = ["uv_build>=0.8.9,<0.9.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "evoca[mcp,openai,postgres]",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.4.1.post1",
+    "ruff>=0.17.4",
+    "httpx2>=2.16.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "live: calls a real model, runs only with EVOCA_LIVE_TESTS=1 and OPENAI_API_KEY",
+    "postgres: needs a development Postgres on localhost",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "ASYNC"]
+ignore = ["RUF012", "ASYNC109"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501", "RUF043", "ASYNC110", "ASYNC251"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"

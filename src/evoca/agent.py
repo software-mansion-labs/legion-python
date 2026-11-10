@@ -1,0 +1,682 @@
+"""Agents: what they are made of and how they run."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import datetime
+import importlib
+import json
+import logging
+import secrets
+import time
+import warnings
+import weakref
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal, Self
+
+from . import config as configuration
+from . import evaluation, executor, prompt, rate_limiter, telemetry, vault
+from .config import Config
+from .errors import (
+    AgentClassMismatch,
+    AlreadyStarted,
+    Cancelled,
+    EvalError,
+    NotRunning,
+    RateLimited,
+    RateLimitExceeded,
+)
+from .messages import Message, now, truncate, user_content
+from .rate_limiter import RateLimit, ResolvedRateLimit, Rule
+from .store import ConversationState, ExecutorState, Payload, Store, persistence_frequency
+from .tool import Tool, name_of
+
+_logger = logging.getLogger("evoca")
+
+_current: contextvars.ContextVar[Agent | None] = contextvars.ContextVar("evoca_agent", default=None)
+_agents: dict[str, Agent] = {}
+_classes: weakref.WeakValueDictionary[str, type[Agent]] = weakref.WeakValueDictionary()
+
+StartMode = Literal["normal", "resume", "recover"]
+
+
+class Agent:
+    """Base class for agents.
+
+    Subclass it; the docstring is the agent's job description, which its
+    model reads:
+
+        class SupportAgent(Agent):
+            "Helps a signed-in customer with their orders."
+
+            tools = [OrdersTool]
+
+    Everything else is optional:
+
+    - `tools` - `Tool` classes, or instances for tools that take options, such
+      as `AgentTool(agents=[...])`. Generated code reaches a tool by its class
+      name, so two tools of one name, or one named `Help`, draw a warning.
+    - `config` - a dict of `evoca.Config` fields for this agent, over the
+      defaults of `evoca.configure` and under the options given to `start`.
+    - `output_schema` - a JSON Schema for the result the model returns.
+      Defaults to a string.
+    - `action_types` - the actions the model may answer with. Defaults to all
+      four; `("return", "done")` makes an agent that never runs code, and
+      that refuses `eval`, so it cannot be served over MCP.
+    - `system_prompt` - text that replaces the generated system prompt. Used
+      when the application drives the agent; over MCP the instructions are
+      always generated.
+
+    A running agent is an instance of the class, made by `evoca.start` or
+    `evoca.execute`. It handles one request at a time, in the order they
+    arrive, and keeps the conversation between them.
+    """
+
+    tools: ClassVar[Sequence[Tool | type[Tool]]] = ()
+    config: ClassVar[Mapping[str, Any]] = {}
+    output_schema: ClassVar[Mapping[str, Any]] = {"type": "string"}
+    action_types: ClassVar[Sequence[str]] = executor.ACTIONS
+    system_prompt: ClassVar[str | None] = None
+
+    def __init_subclass__(cls, **options: Any) -> None:
+        super().__init_subclass__(**options)
+        if not (cls.__doc__ or "").strip():
+            raise TypeError(f"{cls.__qualname__} must have a docstring: it is the agent's prompt")
+        _classes[class_name(cls)] = cls
+
+        names = [name_of(tool) for tool in cls.tools] + ["Help"]
+        for name in sorted({name for name in names if names.count(name) > 1}):
+            warnings.warn(
+                f"{cls.__qualname__} lists tools with the same name {name}. "
+                "Only one of them is reachable from generated code.",
+                stacklevel=2,
+            )
+
+    def __init__(self, started: _Start) -> None:
+        self.agent_id: str = started.agent_id
+        self.parent_agent_id: str | None = started.parent.agent_id if started.parent else None
+        self.store: Store | None = started.store
+        self.rate_limit: ResolvedRateLimit = started.rate_limit
+        self.effective_config: Config = started.config
+        self.resolved_tools: tuple[Tool, ...] = resolve_tools(type(self))
+        self.sub_agents: dict[str, Agent] = {}
+
+        self._owner: Agent | None = None
+        self._messages: list[Message] = []
+        self._bindings: Any = None
+        self._base_bindings: Any = None
+        self._usage: list[dict[str, Any]] | None = None
+        self._frequency = persistence_frequency(started.store)
+        self._queue: asyncio.Queue[_Request | None] = asyncio.Queue()
+        self._task: asyncio.Task[None] | None = None
+        self._in_flight: _Request | None = None
+        self._announced = False
+        self._stopped = asyncio.Event()
+        self._failure: BaseException | None = None
+
+    @property
+    def running(self) -> bool:
+        return not self._stopped.is_set()
+
+    @property
+    def messages(self) -> list[Message]:
+        """The conversation so far, system prompt first."""
+        return list(self._messages)
+
+    async def call(self, message: Any) -> Any:
+        """Sends a message and waits for the agent's answer.
+
+        `message` is text, an `Image`, or a list of `Text` and `Image` parts;
+        anything else is sent as its `repr`. Returns the result of the turn:
+        text, or a value matching the agent's `output_schema`, or `None` when
+        the model finished without one. Raises a `Cancelled` subclass when the
+        turn ends without an answer.
+
+        A call waits its turn behind the requests before it. One whose caller
+        gives up while it waits never runs; one already running finishes.
+        """
+        return await self._submit("message", message, wait=True)
+
+    def cast(self, message: Any) -> None:
+        """Sends a message without waiting for the answer."""
+        self._submit("message", message, wait=False)
+
+    async def eval(
+        self,
+        code: str,
+        *,
+        vault: Mapping[str, Any] | None = None,
+        require_agent: type[Agent] | None = None,
+        exclude_tools: Sequence[type[Tool]] | Callable[[Tool], bool] = (),
+    ) -> str:
+        """Runs `code` in the agent's sandbox and returns what its model would read.
+
+        This is the agent without its model. Nothing is sent to an LLM: the
+        code is taken as the agent's own step and evaluated with its tools,
+        limits, eval guard and variables, then appended to the conversation
+        and saved like a turn. It is what the MCP server runs for a host's
+        model, and what a console or a test can use to drive an agent by
+        hand. Variables persist between calls unless `binding_scope` is
+        `"iteration"`, and the model's next turn sees them whatever the scope.
+
+        Returns the formatted result. Raises `EvalError`, whose message is the
+        text the code's author should read, when the code was refused or
+        failed, or when the step could not be saved after it ran; and
+        `RateLimited` when a rate limit denied the call before it ran.
+
+        - `vault` - values put in the vault for this call only
+        - `require_agent` - refuses the call unless the agent is of this class
+        - `exclude_tools` - tool classes left out for this call only, or a
+          function given each tool that returns `True` for those to leave out
+        """
+        if not isinstance(code, str):
+            raise TypeError(f"expected code to be a string, got: {code!r}")
+        options = _EvalOptions(dict(vault or {}), require_agent, exclude_tools)
+        return await self._submit("eval", code, options, wait=True)
+
+    async def stop(self) -> None:
+        """Stops the agent after the requests already sent to it, and waits for that."""
+        if self.running:
+            self._queue.put_nowait(None)
+        await self._stopped.wait()
+
+    def cancel(self) -> None:
+        """Stops the agent at once, in the middle of a turn if it is in one."""
+        if self._task is not None:
+            self._task.cancel()
+
+    async def wait(self) -> None:
+        """Waits until the agent has stopped, and raises what made it fail, if anything did."""
+        await self._stopped.wait()
+        if self._failure is not None:
+            raise self._failure
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exception: object) -> None:
+        if exception[0] is None:
+            await self.stop()
+        else:
+            self.cancel()
+            await self._stopped.wait()
+
+    def __repr__(self) -> str:
+        state = "running" if self.running else "stopped"
+        return f"<{type(self).__name__} {self.agent_id!r} {state}>"
+
+    def _submit(self, kind: str, payload: Any, options: Any = None, *, wait: bool) -> Any:
+        if not self.running:
+            raise NotRunning(f"{self!r} has stopped")
+        reply = asyncio.get_running_loop().create_future() if wait else None
+        self._queue.put_nowait(_Request(kind, payload, options, reply))
+        return reply
+
+    async def _serve(
+        self, vault_values: Mapping[str, Any], mode: StartMode, executor_state: ExecutorState | None
+    ) -> None:
+        _current.set(self)
+        vault.merge(vault_values)
+        try:
+            if mode == "recover":
+                await self._finish_turn(executor_state)
+                return
+            if mode == "resume":
+                await self._finish_turn(executor_state)
+
+            idle_timeout = self.effective_config.idle_timeout
+            while True:
+                try:
+                    async with asyncio.timeout(idle_timeout):
+                        request = await self._queue.get()
+                except TimeoutError:
+                    return
+                if request is None:
+                    return
+                if request.reply is not None and request.reply.cancelled():
+                    continue
+                self._in_flight = request
+                try:
+                    if request.kind == "eval":
+                        result = await self._handle_eval(request.payload, request.options)
+                    else:
+                        result = await self._handle_message(request.payload)
+                except (Cancelled, EvalError) as error:
+                    request.fail(error)
+                else:
+                    request.succeed(result)
+                self._in_flight = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # Memory and store no longer agree, so the agent stops; a start
+            # under the same id continues from what the store holds.
+            self._failure = error
+            if self._in_flight is None or self._in_flight.reply is None:
+                _logger.exception("%r failed and stopped", self)
+        finally:
+            self._close()
+
+    def _close(self) -> None:
+        if self._stopped.is_set():
+            return
+        self._stopped.set()
+        if _agents.get(self.agent_id) is self:
+            del _agents[self.agent_id]
+        if self._owner is not None:
+            self._owner.sub_agents.pop(self.agent_id, None)
+        for sub_agent in list(self.sub_agents.values()):
+            sub_agent.cancel()
+
+        reason = self._failure or NotRunning(f"{self!r} stopped before it answered")
+        if self._in_flight is not None:
+            self._in_flight.fail(reason)
+        while not self._queue.empty():
+            waiting = self._queue.get_nowait()
+            if waiting is not None:
+                waiting.fail(NotRunning(f"{self!r} stopped before it answered"))
+        if self._announced:
+            telemetry.emit("evoca.agent.stopped", {"system_time": time.time()}, self._metadata())
+
+    def _metadata(self) -> dict[str, Any]:
+        metadata: dict[str, Any] = {"agent": type(self), "agent_id": self.agent_id}
+        if self.parent_agent_id is not None:
+            metadata["parent_agent_id"] = self.parent_agent_id
+        return metadata
+
+    async def _finish_turn(self, executor_state: ExecutorState | None) -> None:
+        """Finishes the turn a resumed or recovered conversation stopped in, if any."""
+        state = ConversationState(tuple(self._messages[1:]), executor_state=executor_state)
+        if state.unfinished_turn:
+            with contextlib.suppress(Cancelled):
+                await self._run_turn(executor_state)
+
+    async def _handle_message(self, message: Any) -> Any:
+        await self._enforce(self.rate_limit.rules)
+        content = user_content(message, self.effective_config.max_message_length)
+        self._messages.append(Message("user", content))
+        # Saved before the turn runs, so views built on the store show the
+        # message without waiting for the answer.
+        await self._save(conversation_state=self._snapshot(), status="running")
+        return await self._run_turn(None)
+
+    async def _run_turn(self, executor_state: ExecutorState | None) -> Any:
+        conversation_scope = self.effective_config.binding_scope == "conversation"
+        # What the turn goes back to when it ends, unless variables outlive
+        # turns: a new turn starts from it, a resumed turn's checkpoint saved it.
+        base = self._base_bindings if executor_state is not None else self._bindings
+
+        async def save_step(
+            messages: Sequence[Message],
+            bindings: Any,
+            state: ExecutorState,
+            turn_usage: Sequence[dict[str, Any]],
+        ) -> None:
+            snapshot = ConversationState(tuple(messages[1:]), bindings, base, state)
+            await self._save(conversation_state=snapshot, usage=self._with_usage(turn_usage))
+
+        checkpoint = save_step if self._frequency == "step" else None
+
+        sub_agents_before = set(self.sub_agents)
+        metadata = {"agent": type(self), "message": self._messages[-1].content}
+        with telemetry.span("evoca.agent.message", metadata) as stop:
+            before = sum(1 for message in self._messages if message.type == "assistant")
+            turn = await executor.run(
+                self, self._messages, self._bindings, executor_state, checkpoint
+            )
+            after = sum(1 for message in turn.messages if message.type == "assistant")
+            stop.update(
+                iterations=after - before,
+                status="cancel" if turn.cancelled else "ok",
+                result=turn.cancelled.reason if turn.cancelled else turn.value,
+                bindings=turn.bindings,
+            )
+
+        if not conversation_scope:
+            # The ids of the sub-agents the turn started go with its variables,
+            # and so do the sub-agents.
+            for agent_id, sub_agent in list(self.sub_agents.items()):
+                if agent_id not in sub_agents_before:
+                    sub_agent.cancel()
+
+        self._messages = turn.messages
+        self._bindings = turn.bindings if conversation_scope else base
+        self._usage = self._with_usage(turn.usage)
+        await self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+
+        if turn.cancelled is not None:
+            raise turn.cancelled
+        return turn.value
+
+    async def _handle_eval(self, code: str, options: _EvalOptions) -> str:
+        config = self.effective_config
+        agent_class = type(self)
+        self._refuse_eval(code, options)
+        await self._enforce(self.rate_limit.rules)
+
+        if callable(options.exclude_tools):
+            excluded = [tool for tool in self.resolved_tools if options.exclude_tools(tool)]
+        else:
+            classes = tuple(options.exclude_tools)
+            excluded = [tool for tool in self.resolved_tools if isinstance(tool, classes)]
+
+        action = {"action": "eval_and_continue", "code": code}
+        failed = False
+        with vault.scope(options.vault):
+            try:
+                result = await evaluation.run(
+                    self, code, self._bindings, action="eval_and_continue", excluded=excluded
+                )
+            except EvalError as error:
+                failed = True
+                bindings = self._bindings
+                text = truncate(evaluation.format_error(error), config.max_message_length)
+            else:
+                bindings = None if config.binding_scope == "iteration" else result.bindings
+                text = evaluation.format_result(result, bindings, self)
+
+        entry = {"at": now(), "evals": 1, "message_index": len(self._messages) - 1}
+        messages = [
+            *self._messages,
+            Message("assistant", json.dumps(action)),
+            Message("error" if failed else "eval_result", text),
+        ]
+        usage = None if self._usage is None else [*self._usage, entry]
+
+        # Saved once, after it ran, and never as running: recovery would finish
+        # a running row through the model's loop, which a conversation driven
+        # by an outside model does not have.
+        try:
+            await self._save(
+                conversation_state=ConversationState(tuple(messages[1:]), bindings),
+                status="idle",
+                usage=usage,
+            )
+        except Exception:
+            _logger.exception("%s could not save an eval step", agent_class.__name__)
+            # The evaluation still counts: its entry, naming no message, is kept
+            # for the next save that succeeds. A limiter may have marked the
+            # row running; this frees the slot if the store answers again.
+            with contextlib.suppress(Exception):
+                await self._save(status="idle")
+            if self._usage is not None:
+                self._usage.append({**entry, "message_index": None})
+            raise EvalError(
+                "The code ran, but the step could not be saved. Its effects stand; "
+                "its variables were discarded and do not exist."
+            ) from None
+
+        self._messages, self._bindings, self._usage = messages, bindings, usage
+        if failed:
+            raise EvalError(text)
+        return text
+
+    def _refuse_eval(self, code: str, options: _EvalOptions) -> None:
+        agent_class = type(self)
+        max_length = self.effective_config.max_message_length
+        required = options.require_agent or agent_class
+
+        if not {"eval_and_continue", "eval_and_complete"} & set(agent_class.action_types):
+            raise EvalError(
+                f"{agent_class.__name__} runs no code: its action_types allow no evaluation"
+            )
+        if required is not agent_class:
+            raise EvalError(
+                f"This call requires {required.__name__}; "
+                f"the agent it reached is {agent_class.__name__}"
+            )
+        try:
+            size = len(code.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise EvalError("The code is not valid UTF-8") from None
+        # The code is kept as a message of the conversation, so it is held to
+        # the same limit as any other.
+        if max_length is not None and size > max_length:
+            raise EvalError(
+                f"The code is {size} bytes, over the {max_length} byte limit; send less at a time"
+            )
+
+    async def _enforce(self, rules: Sequence[Rule]) -> None:
+        limiter = self.rate_limit.limiter
+        if limiter is None or not rules:
+            return
+        try:
+            await limiter.enforce(self.agent_id, rules)
+        except RateLimitExceeded as error:
+            telemetry.emit(
+                "evoca.rate_limit.exceeded",
+                {"system_time": time.time()},
+                {
+                    **self._metadata(),
+                    "identity": error.identity,
+                    "policy": error.policy,
+                    "usage": error.usage,
+                    "violations": error.violations,
+                },
+            )
+            raise RateLimited(error.violations) from None
+
+    async def _save(self, **fields: Any) -> None:
+        if self.store is not None:
+            await self.store.save(Payload(agent_id=self.agent_id, **fields))
+
+    def _snapshot(self) -> ConversationState:
+        return ConversationState(tuple(self._messages[1:]), self._bindings)
+
+    def _with_usage(self, turn_usage: Sequence[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """The agent's usage with a turn's appended, indexed as the store counts messages.
+
+        The executor indexes the conversation it was given, which starts with
+        the system prompt; stored messages leave it out, so entries point one
+        earlier.
+        """
+        if self._usage is None:
+            return None
+        stored = [
+            {**entry, "message_index": entry["message_index"] - 1}
+            if isinstance(entry.get("message_index"), int)
+            else dict(entry)
+            for entry in turn_usage
+        ]
+        return [*self._usage, *stored]
+
+
+@dataclass
+class _Start:
+    agent_id: str
+    parent: Agent | None
+    store: Store | None
+    rate_limit: ResolvedRateLimit
+    config: Config
+
+
+@dataclass
+class _EvalOptions:
+    vault: dict[str, Any]
+    require_agent: type[Agent] | None
+    exclude_tools: Sequence[type[Tool]] | Callable[[Tool], bool]
+
+
+@dataclass
+class _Request:
+    kind: str
+    payload: Any
+    options: Any
+    reply: asyncio.Future[Any] | None
+
+    def succeed(self, result: Any) -> None:
+        if self.reply is not None and not self.reply.done():
+            self.reply.set_result(result)
+
+    def fail(self, error: BaseException) -> None:
+        if self.reply is not None and not self.reply.done():
+            self.reply.set_exception(error)
+
+
+def resolve_tools(agent_class: type[Agent]) -> tuple[Tool, ...]:
+    """The tools an agent class lists, with the classes among them instantiated."""
+    return tuple(tool() if isinstance(tool, type) else tool for tool in agent_class.tools)
+
+
+def current_agent() -> Agent | None:
+    """The agent whose turn or evaluation the calling code is part of, if any.
+
+    Inside a tool method this is the agent running the tool.
+    """
+    return _current.get()
+
+
+def lookup(agent_id: str) -> Agent | None:
+    """The running agent that owns `agent_id` in this process, or `None`."""
+    agent = _agents.get(valid_agent_id(agent_id))
+    return agent if agent is not None and agent.running else None
+
+
+def class_name(agent_class: type) -> str:
+    """The name an agent class is stored under."""
+    return f"{agent_class.__module__}.{agent_class.__qualname__}"
+
+
+def class_named(name: str) -> type[Agent] | None:
+    """The agent class a stored name refers to, importing its module if need be."""
+    found = _classes.get(name)
+    if found is not None:
+        return found
+    module_name, _, qualified_name = name.rpartition(".")
+    while module_name:
+        try:
+            target: Any = importlib.import_module(module_name)
+        except ImportError:
+            module_name, _, head = module_name.rpartition(".")
+            qualified_name = f"{head}.{qualified_name}"
+            continue
+        for part in qualified_name.split("."):
+            target = getattr(target, part, None)
+        return target if isinstance(target, type) and issubclass(target, Agent) else None
+    return None
+
+
+async def start(
+    agent_class: type[Agent],
+    *,
+    agent_id: str | None = None,
+    store: Store | None = None,
+    rate_limit: RateLimit | None = None,
+    vault: Mapping[str, Any] | None = None,
+    _mode: StartMode = "normal",
+    _owner: Agent | None = None,
+    **config: Any,
+) -> Agent:
+    """Starts a long-lived agent that keeps its conversation across calls.
+
+        agent = await evoca.start(AssistantAgent)
+        answer = await agent.call("What is the capital of France?")
+        follow_up = await agent.call("And its population?")
+        await agent.stop()
+
+    The agent runs as a task of the current event loop until `stop`, its
+    `idle_timeout`, or the end of the loop; `async with` stops it on the way
+    out. It sees the context variables and the vault of the code that started
+    it, as they were at the start.
+
+    - `store`, `agent_id` - persist the conversation; see `evoca.store`. A
+      store set with `evoca.configure` applies to every agent, and an agent
+      started inside another agent's run inherits that agent's. `agent_id`
+      needs a store. Without an id one is generated: read `agent.agent_id`.
+      An id belongs to one running agent, and a second start raises
+      `AlreadyStarted` carrying it; and to one agent class, so starting
+      another class under an id the store holds a conversation for raises
+      `AgentClassMismatch`.
+    - `rate_limit` - a `RateLimit` checked when the agent starts and before
+      every turn; see `evoca.rate_limiter`. A denied start raises
+      `RateLimited` and leaves nothing running and nothing saved.
+    - `vault` - values put in the agent's vault for its tools to read: the way
+      to hand an agent something request-specific when it is started away
+      from the code that holds it.
+    - any `evoca.Config` field, such as `model` or `max_iterations`
+    """
+    enclosing = current_agent()
+    store = store or (enclosing.store if enclosing else None) or configuration.settings.store
+    if agent_id is None:
+        agent_id = secrets.token_urlsafe(16)
+    elif store is None:
+        raise ValueError("agent_id requires a store - pass one or set evoca.configure(store=...)")
+    valid_agent_id(agent_id)
+
+    track_usage = configuration.settings.track_usage
+    resolved_limit = rate_limiter.resolve(rate_limit)
+    check_store = getattr(resolved_limit.limiter, "check_store", None)
+    if resolved_limit.active and check_store is not None:
+        check_store(store, track_usage, resolved_limit.rules)
+    resolved_config = configuration.resolve(agent_class.config, config)
+
+    owner = _agents.get(agent_id)
+    if owner is not None:
+        raise AlreadyStarted(owner)
+    agent = agent_class(_Start(agent_id, enclosing, store, resolved_limit, resolved_config))
+    _agents[agent_id] = agent
+    if _owner is not None:
+        # Before the first await, so a start counts against the owner's cap at once.
+        agent._owner = _owner
+        _owner.sub_agents[agent_id] = agent
+
+    try:
+        stored = await store.get(agent_id) if store is not None else None
+        requested = class_name(agent_class)
+        if stored is not None and stored.agent_class not in (None, requested):
+            raise AgentClassMismatch(agent_id, stored.agent_class, requested)
+
+        # Checked against `max_agents` only, so the agent counts from its start;
+        # every turn checks the other limits. Resumed and recovered runs finish
+        # work that was already allowed.
+        if _mode == "normal":
+            await agent._enforce(rate_limiter.start_rules(resolved_limit.rules))
+
+        tools = evaluation.tools_of(agent)
+        system_prompt = prompt.system_prompt(agent_class, resolved_config, tools)
+        telemetry.emit("evoca.agent.started", {"system_time": time.time()}, agent._metadata())
+        agent._announced = True
+
+        state = stored.conversation_state if stored is not None else None
+        executor_state = state.executor_state if state is not None else None
+        agent._messages = [Message("system", system_prompt), *(state.messages if state else ())]
+        agent._usage = list((stored.usage if stored else None) or []) if track_usage else None
+        if state is not None:
+            agent._base_bindings = state.base_bindings
+            agent._bindings = state.bindings
+            # A normal start over a checkpoint abandons that turn, so it keeps
+            # what the turn would have gone back to.
+            if _mode == "normal" and executor_state is not None:
+                scope = resolved_config.binding_scope
+                agent._bindings = {"conversation": state.bindings, "turn": state.base_bindings}.get(
+                    scope
+                )
+
+        await agent._save(
+            agent_class=requested,
+            parent_agent_id=agent.parent_agent_id,
+            started_at=datetime.datetime.now(datetime.UTC),
+            usage=agent._usage,
+        )
+    except BaseException:
+        agent._close()
+        raise
+
+    agent._task = asyncio.get_running_loop().create_task(
+        agent._serve(dict(vault or {}), _mode, executor_state),
+        name=f"evoca-agent-{agent_id}",
+    )
+    # A task cancelled before its first step never runs its own cleanup.
+    agent._task.add_done_callback(lambda _task: agent._close())
+    return agent
+
+
+def valid_agent_id(agent_id: Any) -> str:
+    if isinstance(agent_id, str):
+        with contextlib.suppress(UnicodeEncodeError):
+            agent_id.encode("utf-8")
+            return agent_id
+    raise ValueError(f"agent_id must be a valid UTF-8 string, got: {agent_id!r}")

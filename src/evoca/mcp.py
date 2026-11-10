@@ -1,0 +1,555 @@
+"""Serves an agent to MCP hosts as a server with two tools, `repl` and `help`.
+
+    server = MCPServer(SupportAgent, name="my_app", version="1.0.0")
+
+    app = server.streamable_http_app()      # an ASGI app serving /mcp
+    await server.run_stdio()                # or over stdio
+
+An MCP host brings its own model. That model reads the server instructions:
+the agent's docstring and its tools, each by name and one-line summary. It
+reads a tool in full with `help` before the first call, and the sandbox's
+language and rules from the `repl` tool's description. The model then
+writes code and the server runs it with `Agent.eval`. The agent makes no
+model request of its own, so the application needs no API key; what a
+`repl` call costs is one evaluation, plus whatever its tools do. `help` is
+answered from the tool docs without touching the agent: nothing saved,
+nothing rate limited.
+
+A tool whose `mcp` is `False` is left out over MCP even when the agent lists
+it; `AgentTool` and `HumanTool` are two. An agent whose `action_types` allow
+no evaluation answers every `repl` call with a tool error.
+
+## Sessions are agents
+
+Every `repl` call runs in a regular agent, started with the options
+`evoca.start` takes. `session` decides which: it receives a `SessionContext`
+for the call and returns those options.
+
+    def session(context: SessionContext) -> dict:
+        if context.access_token is None:
+            return {}
+        user = users.from_subject(context.access_token.subject)
+        per_minute = Policy(window_seconds=60, max_evals=30)
+        return {
+            "agent_id": f"mcp:user:{user.id}",
+            "vault": {"current_user": user},
+            "rate_limit": RateLimit(rules=[Rule({"user": user.id}, per_minute)]),
+        }
+
+With an `agent_id` the call runs in that agent, started on demand and found
+again on every later call, whatever MCP session it comes from; it needs a
+store. Give each user an id of their own: whoever reaches an agent shares
+its history and variables. `vault` is put in the agent for one call and
+taken out after it, so it may change from request to request; it is how
+tools learn who is calling. Every other option is read once, when the agent
+starts. An agent already running under the id keeps its own options, and
+must be of the server's agent class or every call to it is refused.
+
+Without an `agent_id`, every MCP session gets an anonymous agent of its own,
+started on its first call and stopped when the session is deleted or after
+`idle_timeout` (thirty minutes unless `session` says otherwise). Over HTTP,
+pair that with a `token_verifier`, or anyone who reaches the endpoint gets a
+sandbox.
+
+Over HTTP, sessions need a protocol revision that has them, so the server
+does not offer the stateless 2026-07-28 revision there: clients negotiate
+the handshake revisions instead. A client that speaks it anyway gets an agent
+per call unless `session` names one. Over stdio there is one caller and one
+agent, whatever the revision.
+
+## Limits
+
+- A `repl` call is given up on after `request_timeout` seconds: the agent's
+  `sandbox_timeout` plus thirty by default, so a slow evaluation fails as a
+  sandbox timeout the model can read. A call still waiting for a busy agent
+  when it times out never runs; one already running finishes and is saved,
+  so a retry runs the code a second time.
+- Hosts read only so much of the instructions and of a tool description;
+  Claude Code cuts both at 2,048 characters. The server logs a warning when
+  either is longer than `instructions_budget`.
+- Over HTTP, a request whose `Origin` is not local and not in
+  `allowed_origins` is refused with 403, so a web page open in a browser
+  cannot reach a server on localhost through DNS rebinding. Requests with
+  no `Origin`, as CLI and desktop hosts send them, are served.
+
+Needs the `mcp` extra: `pip install "evoca[mcp]"`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+import mcp.types as types
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.context import ServerRequestContext
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from . import agent as agents
+from . import config as configuration
+from . import prompt, telemetry
+from .agent import Agent
+from .errors import AgentClassMismatch, AlreadyStarted, EvalError, NotRunning, RateLimited
+from .tool import Tool
+from .tools.help import HELP
+
+_logger = logging.getLogger("evoca")
+
+DEFAULT_INSTRUCTIONS_BUDGET = 2048
+DEFAULT_IDLE_TIMEOUT = 30 * 60.0
+REQUEST_SLACK = 30.0
+
+_SESSION_HEADER = "mcp-session-id"
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_STDIO_SESSION = "stdio"
+
+
+@dataclass(frozen=True)
+class SessionContext:
+    """What is known about the caller of one MCP request.
+
+    `session_id` is the transport's session, `None` where there is none.
+    `headers` are the HTTP request's, empty over stdio. `access_token` is
+    what the server's `token_verifier` made of the bearer token, `None`
+    without one.
+    """
+
+    session_id: str | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    access_token: AccessToken | None = None
+
+
+Session = Callable[[SessionContext], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+
+
+class MCPServer:
+    """An MCP server for one agent class. See the module documentation.
+
+    - `agent` - the `Agent` class to expose
+    - `name`, `version` - the server info shown by hosts
+    - `session` - picks each call's agent; see "Sessions are agents"
+    - `instructions` - text that replaces the generated server instructions
+    - `instructions_budget` - how many characters of the instructions and of
+      the `repl` description the hosts you target read; `None` skips the check
+    - `request_timeout` - seconds one `repl` call may take. Required when the
+      agent has no `sandbox_timeout` to derive it from
+    """
+
+    def __init__(
+        self,
+        agent: type[Agent],
+        *,
+        name: str,
+        version: str,
+        session: Session | None = None,
+        instructions: str | None = None,
+        instructions_budget: int | None = DEFAULT_INSTRUCTIONS_BUDGET,
+        request_timeout: float | None = None,
+    ) -> None:
+        self.agent = agent
+        self.name = name
+        self.version = version
+        self._session = session
+        self._config = configuration.resolve(agent.config, {})
+        self._tools: tuple[Tool, ...] = (
+            *(tool for tool in agents.resolve_tools(agent) if tool.mcp),
+            HELP,
+        )
+        self._anonymous: dict[str, Agent] = {}
+        self._warned_open = False
+
+        if request_timeout is None:
+            if self._config.sandbox_timeout is None:
+                raise ValueError(
+                    f"{agent.__name__} has no sandbox timeout, so no request timeout can be "
+                    "derived from it; pass request_timeout to MCPServer"
+                )
+            request_timeout = self._config.sandbox_timeout + REQUEST_SLACK
+        self.request_timeout = request_timeout
+
+        self.instructions = instructions or prompt.system_prompt(
+            agent, self._config, self._tools, mode="mcp"
+        )
+        self.repl_description = _repl_description(self._config)
+        if instructions_budget is not None:
+            self._check_size("server instructions are", self.instructions, instructions_budget)
+            self._check_size("repl tool description is", self.repl_description, instructions_budget)
+
+    def protocol_server(self, *, sessions: bool = False) -> Server[Any]:
+        """The MCP SDK server behind this one, for a transport of your own.
+
+        `sessions=True` is for transports whose requests carry a session id,
+        as Streamable HTTP's do: a host's variables hang on the session, and
+        the stateless protocol revision has none, so that server leaves
+        discovery out and clients fall back to the handshake revisions.
+        """
+        server: Server[Any] = Server(
+            self.name,
+            version=self.version,
+            instructions=self.instructions,
+            on_list_tools=self._list_tools,
+            on_call_tool=self._call_tool,
+        )
+        if sessions:
+            server.add_request_handler("server/discover", types.RequestParams, _no_discovery)
+        return server
+
+    def streamable_http_app(
+        self,
+        *,
+        path: str = "/mcp",
+        allowed_origins: Sequence[str] | Literal["any"] = (),
+        **options: Any,
+    ) -> Starlette:
+        """An ASGI application that serves the agent over Streamable HTTP at `path`.
+
+        `allowed_origins` lists the origins, scheme and port included, that
+        browsers may call from besides localhost; `"any"` turns the check
+        off. Other keyword arguments go to the MCP SDK's
+        `Server.streamable_http_app`: `token_verifier` and `auth` for bearer
+        tokens, `json_response`, `session_idle_timeout`, `max_sessions`,
+        `max_request_body_size` and the rest.
+
+        Run it with any ASGI server. When mounting it inside another
+        application, run its lifespan too: the MCP session manager lives in it.
+        """
+        if options.get("token_verifier") is None and not self._warned_open:
+            self._warned_open = True
+            _logger.warning(
+                "%s serves MCP over HTTP without a token_verifier, so anyone who reaches it "
+                "can call `repl`; pass token_verifier and auth to streamable_http_app "
+                "before exposing it beyond localhost",
+                self.name,
+            )
+        # The Origin check below replaces the SDK's, which also pins the Host
+        # header to localhost and so refuses any deployed hostname.
+        options.setdefault(
+            "transport_security", TransportSecuritySettings(enable_dns_rebinding_protection=False)
+        )
+        server = self.protocol_server(sessions=True)
+        app = server.streamable_http_app(streamable_http_path=path, **options)
+        app.add_middleware(_SessionEnd, server=self)
+        app.add_middleware(_OriginCheck, allowed_origins=allowed_origins)
+        return app
+
+    async def run_stdio(self) -> None:
+        """Serves the agent over the process's stdin and stdout until stdin closes.
+
+        stdout carries the protocol, so keep logs off it.
+        """
+        try:
+            async with stdio_server() as (read_stream, write_stream):
+                server = self.protocol_server()
+                await server.run(read_stream, write_stream, server.create_initialization_options())
+        finally:
+            await self.end_session(None)
+
+    async def repl(self, code: str, context: SessionContext | None = None) -> str:
+        """Runs `code` as one step of the caller's agent and returns the result text.
+
+        What the `repl` tool does, callable without a transport. Raises
+        `EvalError` with the text the host's model should read when the code
+        failed, was refused, timed out or was rate limited.
+        """
+        context = context or SessionContext()
+        metadata = {"agent": self.agent, "session_id": context.session_id, "code": code}
+        options = dict(await self._session_options(context))
+        vault = dict(options.pop("vault", None) or {})
+        agent, ephemeral = await self._agent_for(context, options)
+        metadata["agent_id"] = agent.agent_id
+
+        failure: EvalError | None = None
+        text = ""
+        with telemetry.span("evoca.mcp.call", metadata) as stop:
+            try:
+                async with asyncio.timeout(self.request_timeout):
+                    text = await agent.eval(
+                        code,
+                        vault=vault,
+                        require_agent=self.agent,
+                        exclude_tools=lambda tool: not tool.mcp,
+                    )
+            except EvalError as error:
+                failure = error
+            except TimeoutError:
+                failure = EvalError(
+                    f"The call timed out after {self.request_timeout * 1000:g} ms. It may "
+                    "still finish and its step be saved, so check the variables before "
+                    "running it again."
+                )
+            except RateLimited as error:
+                failure = EvalError(_rate_limited(error))
+            except NotRunning:
+                failure = EvalError("The session's agent stopped; send the call again.")
+            finally:
+                if ephemeral:
+                    agent.cancel()
+            stop["success"] = failure is None
+            if failure is not None:
+                stop["error"] = str(failure)
+
+        if failure is not None:
+            raise failure
+        return text
+
+    async def help(self, tool: str | None = None, context: SessionContext | None = None) -> str:
+        """The reference of one of the agent's tools, or the list of them all.
+
+        What the `help` tool does: the text `Help.help` returns inside `repl`.
+        """
+        context = context or SessionContext()
+        options = await self._session_options(context)
+        agent_id = options.get("agent_id")
+        anonymous = self.anonymous_agent(context.session_id)
+        if agent_id is None and anonymous is not None:
+            agent_id = anonymous.agent_id
+        metadata = {
+            "agent": self.agent,
+            "agent_id": agent_id,
+            "session_id": context.session_id,
+            "tool": tool,
+        }
+        with telemetry.span("evoca.mcp.call", metadata) as stop:
+            stop["success"] = True
+            if tool is None:
+                return prompt.tool_index(self._tools)
+            return prompt.tool_help(self._tools, tool)
+
+    async def end_session(self, session_id: str | None) -> None:
+        """Stops the anonymous agent of an MCP session that ended."""
+        agent = self._anonymous.pop(session_id or _STDIO_SESSION, None)
+        if agent is not None:
+            agent.cancel()
+
+    def anonymous_agent(self, session_id: str | None) -> Agent | None:
+        """The running anonymous agent of an MCP session, if it has one."""
+        agent = self._anonymous.get(session_id or _STDIO_SESSION)
+        return agent if agent is not None and agent.running else None
+
+    async def _session_options(self, context: SessionContext) -> Mapping[str, Any]:
+        if self._session is None:
+            return {}
+        options = self._session(context)
+        if inspect.isawaitable(options):
+            options = await options
+        return options
+
+    async def _agent_for(
+        self, context: SessionContext, options: dict[str, Any]
+    ) -> tuple[Agent, bool]:
+        """The agent a call runs in, and whether it lives for that call only."""
+        options.setdefault("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+        agent_id = options.get("agent_id")
+        # A request over HTTP that names no session has no later request to
+        # share variables with, and must not share them with other callers.
+        ephemeral = agent_id is None and context.session_id is None and bool(context.headers)
+        key = context.session_id or _STDIO_SESSION
+
+        if agent_id is not None:
+            running = agents.lookup(agent_id)
+        elif ephemeral:
+            running = None
+        else:
+            running = self.anonymous_agent(context.session_id)
+        if running is not None:
+            return running, False
+
+        try:
+            started = await agents.start(self.agent, **options)
+        except AlreadyStarted as error:
+            return error.agent, False
+        except AgentClassMismatch as error:
+            raise EvalError(
+                f"This session's agent id holds a conversation of {error.stored}, "
+                f"not {agents.class_name(self.agent)}"
+            ) from None
+        except RateLimited as error:
+            raise EvalError(_rate_limited(error)) from None
+
+        if agent_id is None and not ephemeral:
+            self._anonymous[key] = started
+        return started, ephemeral
+
+    async def _list_tools(
+        self, context: ServerRequestContext[Any, Any], params: Any
+    ) -> types.ListToolsResult:
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name="repl",
+                    description=self.repl_description,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Code to execute in the sandbox",
+                            }
+                        },
+                        "required": ["code"],
+                    },
+                ),
+                types.Tool(
+                    name="help",
+                    description=_HELP_DESCRIPTION,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "tool": {
+                                "type": "string",
+                                "description": (
+                                    "Tool name as listed in the server instructions; "
+                                    "omit to list all tools"
+                                ),
+                            }
+                        },
+                    },
+                ),
+            ]
+        )
+
+    async def _call_tool(
+        self, context: ServerRequestContext[Any, Any], params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        arguments = params.arguments or {}
+        session = _session_context(context)
+        try:
+            if params.name == "repl":
+                code = arguments.get("code")
+                if not isinstance(code, str):
+                    raise EvalError("repl takes the code to run as a string")
+                text = await self.repl(code, session)
+            elif params.name == "help":
+                tool = arguments.get("tool")
+                text = await self.help(tool if isinstance(tool, str) else None, session)
+            else:
+                raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown tool: {params.name}")
+        except EvalError as error:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(error))], is_error=True
+            )
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+
+    def _check_size(self, what: str, text: str, budget: int) -> None:
+        if len(text) <= budget:
+            return
+        kept, lost = text[:budget], text[budget:]
+        last_words = " ".join(kept.split()[-6:])
+        headings = re.findall(r"^#+ (.+)$", lost, flags=re.MULTILINE)
+        sections = f" That drops the sections: {', '.join(headings)}." if headings else ""
+        _logger.warning(
+            "%s: %s %d characters, and hosts that cap them at %d (Claude Code does) stop reading "
+            'after "...%s".%s Shorten the agent\'s docstring or pass instructions to MCPServer, '
+            "or set instructions_budget (an integer, or None to skip this check).",
+            self.name,
+            what,
+            len(text),
+            budget,
+            last_words,
+            sections,
+        )
+
+
+class _OriginCheck:
+    """Refuses browser requests from origins that are neither local nor listed."""
+
+    def __init__(self, app: ASGIApp, allowed_origins: Sequence[str] | Literal["any"]) -> None:
+        self.app = app
+        self.allowed_origins = allowed_origins
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and self.allowed_origins != "any":
+            origin = _header(scope, "origin")
+            if origin is not None and not self._allowed(origin):
+                response = PlainTextResponse(
+                    f"Origin {origin} is not allowed; list it in allowed_origins", status_code=403
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+    def _allowed(self, origin: str) -> bool:
+        return urlsplit(origin).hostname in _LOCAL_HOSTS or origin in self.allowed_origins
+
+
+class _SessionEnd:
+    """Stops a session's anonymous agent when the host deletes the session."""
+
+    def __init__(self, app: ASGIApp, server: MCPServer) -> None:
+        self.app = app
+        self.server = server
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self.app(scope, receive, send)
+        if scope["type"] == "http" and scope["method"] == "DELETE":
+            session_id = _header(scope, _SESSION_HEADER)
+            if session_id is not None:
+                await self.server.end_session(session_id)
+
+
+def _header(scope: Scope, name: str) -> str | None:
+    wanted = name.encode("ascii")
+    for key, value in scope["headers"]:
+        if key == wanted:
+            return value.decode("latin-1")
+    return None
+
+
+def _session_context(context: ServerRequestContext[Any, Any]) -> SessionContext:
+    request = context.request
+    if request is None:
+        return SessionContext()
+    headers = {name.lower(): value for name, value in request.headers.items()}
+    return SessionContext(
+        session_id=headers.get(_SESSION_HEADER),
+        headers=headers,
+        access_token=get_access_token(),
+    )
+
+
+async def _no_discovery(context: ServerRequestContext[Any, Any], params: Any) -> Any:
+    raise MCPError(code=types.METHOD_NOT_FOUND, message="Method not found", data="server/discover")
+
+
+def _rate_limited(error: RateLimited) -> str:
+    return f"Rate limit exceeded ({', '.join(error.violations)}). Try again later."
+
+
+def _repl_description(config: Any) -> str:
+    """What the host reads about `repl`: the language, whether variables survive
+    between calls, and the sandbox's rules in full, since the instructions
+    under `tool_docs="on_demand"` do not carry them."""
+    sandbox = config.sandbox
+    if config.binding_scope == "iteration":
+        variables = "Variables do not persist between calls."
+    else:
+        variables = "Variables persist across calls."
+    return (
+        f"Run {sandbox.language} code in this server's sandbox and see its result. Call the "
+        f"tools the server instructions list as `Name.method(...)`. {variables}\n\n"
+        f"{sandbox.language} rules:\n{sandbox.constraints.rstrip()}\n"
+    )
+
+
+_HELP_DESCRIPTION = (
+    "Full reference for one of this server's tools: its methods, arguments and return shapes. "
+    "Call it with `tool` set to a name from the server instructions; with no `tool` it lists "
+    "every tool with a one-line summary. Inside `repl`, `Help.help(Name)` and `Help.help()` "
+    "return the same text as a string you can search or slice in code; prefer that when you "
+    "are already writing code."
+)
+
+__all__ = ["MCPServer", "SessionContext"]

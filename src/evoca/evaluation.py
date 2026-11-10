@@ -1,0 +1,147 @@
+"""Evaluates a piece of generated code on behalf of an agent.
+
+The single path through which any driver - the executor's loop, an MCP
+`repl` call, `Agent.eval` - runs code in an agent's sandbox. It composes
+what the agent's config asks for: the eval guard's review, the evaluation
+itself under the configured limits, and the size check of the variables the
+code leaves behind.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import pprint
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from . import _codec, guard, telemetry
+from .errors import EvalError
+from .messages import truncate
+from .sandbox import Evaluation, Limits, SandboxError
+from .tool import Tool
+
+if TYPE_CHECKING:
+    from .agent import Agent
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What the code being evaluated runs as: its tools and the action that ran it."""
+
+    tools: tuple[Tool, ...]
+    action: str
+
+
+_scope: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(
+    "evoca_evaluation", default=None
+)
+
+
+def scope() -> Scope:
+    """The evaluation the calling tool method is part of."""
+    current = _scope.get()
+    if current is None:
+        raise RuntimeError("no evaluation is running in this context")
+    return current
+
+
+def tools_of(agent: Agent, excluded: Sequence[Tool] = ()) -> tuple[Tool, ...]:
+    """The tools an agent's code may call: the listed ones not excluded, and `Help`."""
+    from .tools.help import HELP
+
+    listed = [tool for tool in agent.resolved_tools if tool not in excluded]
+    return (*listed, HELP)
+
+
+async def run(
+    agent: Agent, code: str, bindings: Any, *, action: str, excluded: Sequence[Tool] = ()
+) -> Evaluation:
+    """Evaluates `code` for `agent` over `bindings`.
+
+    Raises `EvalError` when the guard refuses the code, the evaluation fails,
+    or the variables it leaves behind would exceed `max_bindings_bytes`; the
+    bindings given stand in that case, as after any error.
+    """
+    tools = tools_of(agent, excluded)
+    references = [reference for tool in tools for reference in tool.references()]
+    token = _scope.set(Scope(tools, action))
+
+    outcome: Evaluation | EvalError
+    try:
+        with telemetry.span("evoca.sandbox.eval", {"agent": type(agent), "code": code}) as stop:
+            try:
+                outcome = await _guarded(agent, code, bindings, tools, references)
+            except EvalError as error:
+                # Reported as a finished span: failing code is an outcome, not a fault.
+                outcome = error
+                stop.update(success=False, error=str(error))
+            else:
+                stop.update(success=True, result=outcome.value)
+    finally:
+        _scope.reset(token)
+
+    if isinstance(outcome, EvalError):
+        raise outcome
+    return outcome
+
+
+async def _guarded(
+    agent: Agent, code: str, bindings: Any, tools: Sequence[Tool], references: Sequence[type]
+) -> Evaluation:
+    config = agent.effective_config
+    context = guard.GuardContext(type(agent), agent.agent_id, tools)
+    verdict = await guard.review(config.eval_guard, code, context)
+    if isinstance(verdict, guard.Deny):
+        raise EvalError(f"refused by {type(config.eval_guard).__name__}: {verdict.reason}")
+
+    limits = Limits(timeout=config.sandbox_timeout, max_memory=config.sandbox_max_memory)
+    try:
+        evaluation = await config.sandbox.execute(code, [*tools, *references], bindings, limits)
+    except SandboxError as error:
+        raise EvalError(str(error)) from None
+
+    _check_bindings_size(evaluation.bindings, config)
+    return evaluation
+
+
+def format_result(evaluation: Evaluation, bindings: Any, agent: Agent) -> str:
+    """A successful evaluation as the text the model reads back: the value, what
+    the code printed, and the variables now in scope, each cut to `max_message_length`."""
+    config = agent.effective_config
+    max_length = config.max_message_length
+    value = truncate(_show(evaluation.value), max_length)
+    text = f"Code executed successfully. Result:\n```\n{value}\n```\n"
+
+    if evaluation.output:
+        text += f"\nOutput:\n```\n{truncate(evaluation.output.rstrip(), max_length)}\n```\n"
+
+    names = [f"`{name}`" for name in config.sandbox.binding_names(bindings)]
+    if names:
+        text += f"\nAvailable variables: {truncate(', '.join(names), max_length)}"
+    return text
+
+
+def _show(value: Any) -> str:
+    shown = repr(value)
+    if len(shown) <= 100 or isinstance(value, (str, bytes, int, float)):
+        return shown
+    return pprint.pformat(value, width=100)
+
+
+def format_error(error: Any) -> str:
+    """Any failure as text that is safe to send to a model or an MCP host."""
+    text = error if isinstance(error, str) else str(error) or type(error).__name__
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _check_bindings_size(bindings: Any, config: Any) -> None:
+    # "iteration" drops the variables after every execution, so their size never matters.
+    if config.binding_scope == "iteration" or config.max_bindings_bytes is None:
+        return
+    size = len(_codec.dumps(bindings))
+    if size > config.max_bindings_bytes:
+        raise EvalError(
+            f"variables would take {size} bytes, over the {config.max_bindings_bytes} byte "
+            "limit; the result was discarded, keep less in variables"
+        )

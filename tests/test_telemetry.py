@@ -1,0 +1,123 @@
+"""Telemetry: spans around a turn, and the default logger."""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+
+import evoca
+from evoca import telemetry
+from tests.conftest import continue_with, reply
+from tests.support import MathAgent
+
+
+async def test_a_turn_emits_nested_spans_with_the_agent_id(model, events):
+    model.answers(continue_with("x = 1"), reply("done"))
+    agent = await evoca.start(MathAgent)
+    await agent.call("go")
+
+    names = [name.removeprefix("evoca.") for name, _, _ in events]
+    assert names == [
+        "agent.started",
+        "agent.message.start",
+        "iteration.start",
+        "llm.request.start",
+        "llm.request.stop",
+        "sandbox.eval.start",
+        "sandbox.eval.stop",
+        "iteration.stop",
+        "iteration.start",
+        "llm.request.start",
+        "llm.request.stop",
+        "iteration.stop",
+        "agent.message.stop",
+    ]
+    assert all(metadata["agent_id"] == agent.agent_id for _, _, metadata in events)
+
+    by_name = {name: (measurements, metadata) for name, measurements, metadata in events}
+    measurements, metadata = by_name["evoca.agent.message.stop"]
+    assert measurements["duration"] >= 0
+    assert (metadata["message"], metadata["iterations"], metadata["status"]) == ("go", 2, "ok")
+    assert metadata["result"] == "done"
+    assert by_name["evoca.iteration.stop"][1]["action"] == "return"
+    assert by_name["evoca.sandbox.eval.stop"][1]["success"] is True
+    assert by_name["evoca.sandbox.eval.start"][1]["code"] == "x = 1"
+    assert by_name["evoca.llm.request.start"][1]["model"] == "scripted:test"
+
+
+async def test_a_cancelled_turn_and_a_failed_eval_say_so(model, events):
+    model.answers_with(lambda messages: continue_with("1 / 0"))
+    with pytest.raises(evoca.MaxRetriesReached):
+        await evoca.execute(MathAgent, "fail")
+    message_stop = next(
+        metadata for name, _, metadata in events if name == "evoca.agent.message.stop"
+    )
+    assert (message_stop["status"], message_stop["result"]) == ("cancel", "reached_max_retries")
+    eval_stop = next(metadata for name, _, metadata in events if name == "evoca.sandbox.eval.stop")
+    assert eval_stop["success"] is False and "ZeroDivisionError" in eval_stop["error"]
+
+
+def test_a_span_reports_an_exception_and_lets_it_through():
+    seen = []
+    telemetry.attach("t", ["evoca.x.start", "evoca.x.exception"], lambda *event: seen.append(event))
+    with pytest.raises(KeyError), telemetry.span("evoca.x", {"k": 1}):
+        raise KeyError("boom")
+    (start, _, _), (failed, measurements, metadata) = seen
+    assert (start, failed) == ("evoca.x.start", "evoca.x.exception")
+    assert isinstance(metadata["error"], KeyError) and metadata["k"] == 1
+    assert "duration" in measurements
+
+
+def test_a_failing_handler_is_logged_and_does_not_stop_the_caller(caplog):
+    def broken(event, measurements, metadata):
+        raise RuntimeError("handler bug")
+
+    telemetry.attach("broken", ["evoca.x"], broken)
+    with caplog.at_level(logging.ERROR, logger="evoca"):
+        telemetry.emit("evoca.x", {}, {})
+    assert "telemetry handler failed for evoca.x" in caplog.text
+    telemetry.detach("broken")
+    telemetry.detach("never-attached")
+
+
+async def test_the_default_logger_prints_a_readable_run(model, caplog):
+    telemetry.attach_default_logger()
+    model.answers(continue_with("x = 1"), continue_with("1 / 0"), reply("done"))
+    with caplog.at_level(logging.INFO, logger="evoca"):
+        agent = await evoca.start(MathAgent)
+        await agent.call("go " + "y" * 200)
+        await agent.stop()
+    text = caplog.text
+    for expected in (
+        "agent.started MathAgent",
+        "message.start MathAgent 'go yyyy",
+        "iteration.start MathAgent #0",
+        "llm.start scripted:test messages=2",
+        "sandbox.eval.start\n      x = 1",
+        "sandbox.eval.stop ok",
+        "sandbox.eval.stop error",
+        "ZeroDivisionError",
+        "iteration.stop MathAgent #1 action=return",
+        "message.stop MathAgent iterations=3",
+        "agent.stopped MathAgent",
+    ):
+        assert expected in text, expected
+    assert "y" * 100 not in text
+    assert agent.agent_id in text
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+    telemetry.detach_default_logger()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="evoca"):
+        await evoca.start(MathAgent)
+    assert caplog.text == ""
+
+
+async def test_the_default_logger_can_be_narrowed(model, caplog):
+    telemetry.attach_default_logger(level=logging.DEBUG, events=["llm"])
+    model.answers(reply("done"))
+    with caplog.at_level(logging.DEBUG, logger="evoca"):
+        await evoca.execute(MathAgent, "go")
+    assert "llm.start" in caplog.text and "llm.stop" in caplog.text
+    assert "message.start" not in caplog.text and "agent.started" not in caplog.text

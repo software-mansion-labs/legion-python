@@ -1,0 +1,371 @@
+"""A store and a rate limiter kept in Postgres, through an `asyncpg` pool.
+
+    pool = await asyncpg.create_pool(dsn)
+    await evoca.postgres.migrate(pool)
+
+    store = PostgresStore(pool)
+    limiter = PostgresRateLimiter(pool)
+    evoca.configure(store=store, rate_limiter=limiter)
+
+One table holds one row per conversation: the store writes the conversation
+and its usage, the limiter its rate-limit identity, and the limiter counts
+what the store wrote. Both take a `table` name, `evoca_agents` by default;
+give them the same one. Needs the `postgres` extra:
+`pip install "evoca[postgres]"`.
+
+`migrate` creates the table and is safe to run on every start: it applies
+only the schema versions the table has not seen, and records the version in
+the table's comment. To run the statements through a migration tool of your
+own, take them from `migration_sql`.
+
+The table has a trigger that sends the row's `agent_id` on the channel named
+after the table on every insert or update, so a consumer can follow
+conversations with `LISTEN` instead of polling.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import re
+import time
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+from .errors import RateLimitExceeded
+from .rate_limiter import Policy, Rule, check_usage_limits_countable, violations
+from .store import ConversationState, Payload, PersistenceFrequency
+
+if TYPE_CHECKING:
+    import asyncpg
+
+DEFAULT_TABLE = "evoca_agents"
+CURRENT_VERSION = 1
+
+_COLUMNS = (
+    "agent_id",
+    "agent_class",
+    "parent_agent_id",
+    "status",
+    "started_at",
+    "conversation_state",
+    "usage",
+    "ratelimit_metadata",
+)
+
+
+def migration_sql(table: str = DEFAULT_TABLE) -> list[str]:
+    """The statements that bring a database without the table to the current schema."""
+    table = _identifier(table)
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            agent_id text PRIMARY KEY,
+            agent_class text,
+            parent_agent_id text,
+            status text NOT NULL DEFAULT 'idle',
+            started_at timestamptz,
+            conversation_state bytea,
+            usage jsonb[] NOT NULL DEFAULT '{{}}',
+            ratelimit_metadata jsonb,
+            inserted_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )
+        """,
+        f"""
+        CREATE INDEX IF NOT EXISTS {table}_ratelimit_metadata_gin_idx
+        ON {table} USING gin (ratelimit_metadata jsonb_path_ops)
+        """,
+        f"""
+        CREATE OR REPLACE FUNCTION {table}_notify() RETURNS trigger AS $$
+        BEGIN
+            PERFORM pg_notify('{table}', NEW.agent_id);
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+        """,
+        f"DROP TRIGGER IF EXISTS {table}_notify ON {table}",
+        f"""
+        CREATE TRIGGER {table}_notify AFTER INSERT OR UPDATE ON {table}
+        FOR EACH ROW EXECUTE FUNCTION {table}_notify()
+        """,
+        f"COMMENT ON TABLE {table} IS '{CURRENT_VERSION}'",
+    ]
+
+
+async def migrated_version(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> int:
+    """The schema version the table is at, or 0 when it does not exist."""
+    comment = await pool.fetchval(
+        "SELECT obj_description(to_regclass($1), 'pg_class')", _identifier(table)
+    )
+    return int(comment) if comment and comment.isdigit() else 0
+
+
+async def migrate(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> None:
+    """Creates or upgrades the table. Does nothing when it is at the current version."""
+    if await migrated_version(pool, table) >= CURRENT_VERSION:
+        return
+    async with pool.acquire() as connection, connection.transaction():
+        for statement in migration_sql(table):
+            await connection.execute(statement)
+
+
+async def rollback(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> None:
+    """Drops the table and everything `migrate` created with it."""
+    table = _identifier(table)
+    async with pool.acquire() as connection, connection.transaction():
+        await connection.execute(f"DROP TABLE IF EXISTS {table}")
+        await connection.execute(f"DROP FUNCTION IF EXISTS {table}_notify()")
+
+
+class PostgresStore:
+    """An `evoca.store.Store` on a Postgres table.
+
+    `persistence_frequency="step"` also saves every step of a turn, so an
+    interrupted turn can be finished later; see `evoca.store`.
+
+    A conversation is kept as a compressed blob, readable only through Evoca,
+    one row per conversation, upserted on every save. Usage is a `jsonb[]`
+    with one element per request. The row's `status` flips to `'running'`
+    when a turn starts and back to `'idle'` when it completes.
+    """
+
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        table: str = DEFAULT_TABLE,
+        persistence_frequency: PersistenceFrequency = "turn",
+    ) -> None:
+        self.pool = pool
+        self.table = _identifier(table)
+        self.persistence_frequency = persistence_frequency
+
+    async def get(self, agent_id: str) -> Payload | None:
+        if not _storable_id(agent_id):
+            return None
+        row = await self.pool.fetchrow(
+            f"SELECT {', '.join(_COLUMNS)} FROM {self.table} WHERE agent_id = $1", agent_id
+        )
+        return _payload(row) if row is not None else None
+
+    async def list(self, limit: int) -> list[Payload]:
+        rows = await self.pool.fetch(
+            f"SELECT {', '.join(_COLUMNS)} FROM {self.table} ORDER BY updated_at DESC LIMIT $1",
+            limit,
+        )
+        return [_payload(row) for row in rows]
+
+    async def save(self, payload: Payload) -> None:
+        if not isinstance(payload, Payload) or not _storable_id(payload.agent_id):
+            raise TypeError(f"expected a Payload with a text agent_id, got: {payload!r}")
+
+        state = payload.conversation_state
+        values: dict[str, tuple[str, Any]] = {
+            "agent_class": ("text", payload.agent_class),
+            "parent_agent_id": ("text", payload.parent_agent_id),
+            "status": ("text", payload.status),
+            "started_at": ("timestamptz", payload.started_at),
+            "conversation_state": ("bytea", state.dumps() if state is not None else None),
+            "usage": (
+                "jsonb[]",
+                None if payload.usage is None else [_json(entry) for entry in payload.usage],
+            ),
+            "ratelimit_metadata": (
+                "jsonb",
+                None if payload.ratelimit_metadata is None else _json(payload.ratelimit_metadata),
+            ),
+        }
+        given = {name: pair for name, pair in values.items() if pair[1] is not None}
+        columns = ["agent_id", *given, "updated_at"]
+        placeholders = [
+            "$1",
+            *(f"${index}::{kind}" for index, (kind, _) in enumerate(given.values(), 2)),
+            "now()",
+        ]
+        updates = ", ".join(f"{name} = EXCLUDED.{name}" for name in columns[1:])
+        await self.pool.execute(
+            f"INSERT INTO {self.table} ({', '.join(columns)}) VALUES ({', '.join(placeholders)}) "
+            f"ON CONFLICT (agent_id) DO UPDATE SET {updates}",
+            payload.agent_id,
+            *(value for _, value in given.values()),
+        )
+
+
+class PostgresRateLimiter:
+    """An `evoca.rate_limiter.RateLimiter` that counts across every process on the table.
+
+    All of an agent's rules are evaluated inside one transaction: the limiter
+    locks every distinct identity (in a global order, so agents naming the
+    same identities in different orders cannot deadlock), records the agent,
+    then checks the rules in the order given. The first violated rule raises
+    and rolls the whole call back, leaving a record only of allowed calls.
+
+    An agent's rule identities are merged into one JSON document and matched
+    by containment: a rule counts the agents whose document contains its
+    identity, so an agent recorded under `{"ip": ...}` and `{"email": ...}`
+    counts towards both groups, and a broader identity also covers agents
+    recorded with extra fields.
+
+    `max_agents` counts rows by their start time. `max_tokens` and `max_evals`
+    sum the `"total_tokens"` and `"evals"` of usage entries inside the window,
+    and `max_running_agents` counts rows whose status is `running`; those
+    three read what the agent's store writes, so they need that store to be
+    a `PostgresStore` on this pool and table, and an agent started with them
+    and any other store raises `ValueError`. Token and eval limits also need
+    usage tracking.
+
+    A running row counts only while its agent is alive in this process, so a
+    turn interrupted by a crash does not hold a slot forever. Agents mid-turn
+    in other processes are therefore not counted towards `max_running_agents`.
+    """
+
+    def __init__(self, pool: asyncpg.Pool, *, table: str = DEFAULT_TABLE) -> None:
+        self.pool = pool
+        self.table = _identifier(table)
+
+    async def enforce(self, agent_id: str, rules: Sequence[Rule]) -> None:
+        if not isinstance(agent_id, str) or not isinstance(rules, (list, tuple)):
+            raise TypeError(f"invalid rate-limit arguments: {agent_id!r}, {rules!r}")
+
+        metadata: dict[str, Any] = {}
+        for rule in rules:
+            metadata.update(rule.identity)
+        policies = [_policy(rule) for rule in rules]
+        mark_running = any(policy.max_running_agents is not None for policy in policies)
+
+        async with self.pool.acquire() as connection, connection.transaction():
+            # Serializes concurrent calls for one identity, so `max_agents`
+            # counts every transaction in flight, not only the committed ones.
+            for identity in sorted({_json(rule.identity) for rule in rules}):
+                await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1))", identity)
+
+            if mark_running:
+                await connection.execute(
+                    f"INSERT INTO {self.table} (agent_id, ratelimit_metadata, started_at, status) "
+                    "VALUES ($1, $2::jsonb, now(), 'running') ON CONFLICT (agent_id) DO UPDATE "
+                    "SET ratelimit_metadata = EXCLUDED.ratelimit_metadata, status = 'running'",
+                    agent_id,
+                    _json(metadata),
+                )
+            else:
+                await connection.execute(
+                    f"INSERT INTO {self.table} AS agent (agent_id, ratelimit_metadata, started_at) "
+                    "VALUES ($1, $2::jsonb, now()) ON CONFLICT (agent_id) DO UPDATE "
+                    "SET ratelimit_metadata = EXCLUDED.ratelimit_metadata "
+                    "WHERE agent.ratelimit_metadata IS DISTINCT FROM EXCLUDED.ratelimit_metadata",
+                    agent_id,
+                    _json(metadata),
+                )
+
+            for rule, policy in zip(rules, policies, strict=True):
+                usage = await self._usage(connection, rule.identity, policy)
+                found = violations(usage, policy)
+                if found:
+                    raise RateLimitExceeded(
+                        agent_id=agent_id,
+                        identity=rule.identity,
+                        policy=policy,
+                        usage=usage,
+                        violations=found,
+                    )
+
+    def check_store(self, store: Any, track_usage: bool, rules: Sequence[Rule]) -> None:
+        same_store = (
+            isinstance(store, PostgresStore)
+            and store.pool is self.pool
+            and store.table == self.table
+        )
+        check_usage_limits_countable(same_store, store, track_usage, rules)
+
+    async def _usage(
+        self, connection: Any, identity: Mapping[str, Any], policy: Policy
+    ) -> dict[str, int | None]:
+        from .agent import lookup
+
+        encoded = _json(identity)
+        now = time.time()
+        cutoff = datetime.datetime.fromtimestamp(now - policy.window_seconds, datetime.UTC)
+        usage: dict[str, int | None] = {
+            "agents": None,
+            "running": None,
+            "tokens": None,
+            "evals": None,
+        }
+
+        if policy.max_agents is not None:
+            usage["agents"] = await connection.fetchval(
+                f"SELECT count(*) FROM {self.table} "
+                "WHERE ratelimit_metadata @> $1::jsonb AND started_at >= $2",
+                encoded,
+                cutoff,
+            )
+        if policy.max_running_agents is not None:
+            rows = await connection.fetch(
+                f"SELECT agent_id FROM {self.table} "
+                "WHERE ratelimit_metadata @> $1::jsonb AND status = 'running'",
+                encoded,
+            )
+            usage["running"] = sum(1 for row in rows if lookup(row["agent_id"]) is not None)
+
+        for name, limit, key in (
+            ("tokens", policy.max_tokens, "total_tokens"),
+            ("evals", policy.max_evals, "evals"),
+        ):
+            if limit is None:
+                continue
+            # Usage is only ever appended by a save, and every save moves
+            # updated_at, so a row untouched since before the window holds
+            # nothing inside it.
+            usage[name] = await connection.fetchval(
+                f"SELECT coalesce(sum((entry->>$2::text)::numeric), 0)::bigint "
+                f"FROM {self.table} AS agent, unnest(agent.usage) AS entry "
+                "WHERE agent.ratelimit_metadata @> $1::jsonb "
+                "AND (entry->>'at')::numeric >= $3 AND agent.updated_at >= $4",
+                encoded,
+                key,
+                int((now - policy.window_seconds) * 1000),
+                cutoff,
+            )
+        return usage
+
+
+def _policy(rule: Rule) -> Policy:
+    if rule.policy is None:
+        raise ValueError(f"the rule for {dict(rule.identity)!r} has no policy")
+    return rule.policy
+
+
+def _payload(row: Any) -> Payload:
+    state = row["conversation_state"]
+    metadata = row["ratelimit_metadata"]
+    return Payload(
+        agent_id=row["agent_id"],
+        agent_class=row["agent_class"],
+        parent_agent_id=row["parent_agent_id"],
+        status=row["status"],
+        started_at=row["started_at"],
+        conversation_state=ConversationState.loads(state) if state is not None else None,
+        usage=[json.loads(entry) for entry in row["usage"]],
+        ratelimit_metadata=json.loads(metadata) if metadata is not None else None,
+    )
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _storable_id(agent_id: Any) -> bool:
+    if not isinstance(agent_id, str) or "\x00" in agent_id:
+        return False
+    try:
+        agent_id.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _identifier(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,48}", name):
+        raise ValueError(f"expected a lowercase SQL identifier for the table, got: {name!r}")
+    return name
