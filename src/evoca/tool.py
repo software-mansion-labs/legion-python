@@ -25,8 +25,8 @@ class Tool:
 
     Generated code calls public methods on a global named after the class:
     `OrdersTool.track(7)`, or `await OrdersTool.track(7)` for an `async def`.
-    Plain methods run in a worker thread, `async` ones on the event loop,
-    where the code can run several at once. Names starting with an underscore
+    Plain methods run on a pool of threads of Evoca's own, `async` ones on
+    the event loop, where the code can run several at once. Names starting with an underscore
     are shown in the source and cannot be called. Anything a method returns
     can reach the model, so keep each tool a small facade that returns plain
     data.

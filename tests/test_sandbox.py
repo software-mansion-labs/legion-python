@@ -9,10 +9,12 @@ import datetime
 import decimal
 import enum
 import os
+import threading
 import time
 
 import pytest
 
+from evoca import sandbox as sandboxes
 from evoca.sandbox import Evaluation, Limits, PythonSandbox, SandboxError
 from evoca.tool import Tool
 
@@ -103,6 +105,18 @@ class EchoTool(Tool):
     def block(self, seconds):
         time.sleep(seconds)
         return "done"
+
+    async def take(self, value):
+        return len(value)
+
+    def thread(self):
+        return threading.current_thread().name
+
+    def exit(self):
+        raise SystemExit(2)
+
+    async def exit_later(self):
+        raise SystemExit(2)
 
     def _hidden(self):
         return "hidden"
@@ -236,8 +250,19 @@ class TestIsolation:
         for code in ["PlannerAgent()", "PlannerAgent.internal", "PlannerAgent.mro()"]:
             assert "reached the host" not in await error_of(code, tools), code
 
-    async def test_a_tool_passed_as_an_argument_is_the_tool_itself(self):
-        assert await value_of("EchoTool.is_this_tool(EchoTool)", [EchoTool()]) is True
+    async def test_a_tool_passed_as_an_argument_arrives_as_its_name(self):
+        tools = [EchoTool()]
+        assert await value_of("EchoTool.is_this_tool(EchoTool)", tools) is False
+        assert await value_of("EchoTool.kind([EchoTool])", tools) == "list:['EchoTool']"
+
+    async def test_tools_and_classes_the_code_returns_leave_as_their_names(self):
+        tools = [EchoTool(), PlannerAgent]
+        assert await value_of("EchoTool", tools) == "EchoTool"
+        assert await value_of("[EchoTool, {'agent': PlannerAgent}, (PlannerAgent,)]", tools) == [
+            "EchoTool",
+            {"agent": "PlannerAgent"},
+            ("PlannerAgent",),
+        ]
 
     async def test_classes_the_agent_does_not_list_cannot_be_named(self):
         assert "NameError" in await error_of("EchoTool.check(PlannerAgent)", [EchoTool()])
@@ -324,6 +349,13 @@ result
     async def test_application_exception_classes_keep_their_name(self):
         message = await error_of("EchoTool.closed()", [EchoTool()])
         assert "RuntimeError: ShopClosed: come back tomorrow" in message
+
+    async def test_a_tool_that_exits_the_process_fails_only_its_call(self):
+        tools = [EchoTool()]
+        assert "SystemExit: 2" in await error_of("EchoTool.exit()", tools)
+        assert "SystemExit: 2" in await error_of("await EchoTool.exit_later()", tools)
+        caught = "try:\n    EchoTool.exit()\nexcept RuntimeError as error:\n    caught = str(error)\ncaught"
+        assert await value_of(caught, tools) == "SystemExit: 2"
 
     async def test_unsupported_syntax_names_what_is_missing(self):
         message = await error_of("class Mine(Exception):\n    pass")
@@ -580,6 +612,22 @@ class TestHostileShapes:
     async def test_many_tool_calls_in_one_evaluation_work(self):
         code = "total = 0\nfor index in range(3000):\n    total = EchoTool.add(total, index)\ntotal"
         assert await value_of(code, [EchoTool()], timeout=30) == sum(range(3000))
+
+    async def test_async_calls_left_pending_are_capped_in_number(self, monkeypatch):
+        monkeypatch.setattr(sandboxes, "_MAX_PENDING_CALLS", 5)
+        code = "for index in range(10):\n    EchoTool.take('x')\n1"
+        message = await error_of(code, [EchoTool()])
+        assert "5 tool calls are pending" in message
+        gathered = "import asyncio\nawait asyncio.gather(*[EchoTool.take('x') for _ in range(5)])"
+        assert await value_of(gathered, [EchoTool()]) == [1] * 5
+
+    async def test_async_calls_left_pending_hold_no_more_than_the_memory_limit(self):
+        code = "big = 'x' * 1_000_000\nfor index in range(50):\n    EchoTool.take(big)\n1"
+        message = await error_of(code, [EchoTool()], max_memory=20_000_000)
+        assert "pending tool calls hold" in message
+
+    async def test_blocking_tools_run_on_threads_of_their_own(self):
+        assert (await value_of("EchoTool.thread()", [EchoTool()])).startswith("evoca-tool")
 
     async def test_a_tool_that_is_never_awaited_is_cancelled_when_the_code_ends(self):
         tool = EchoTool()
