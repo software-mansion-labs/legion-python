@@ -102,7 +102,7 @@ Before you expose it, add authorization. Until then, tools see no user and anyon
 - **Persistence.** Conversations can be saved through a `Store` - in memory, or in Postgres with `evoca.postgres.PostgresStore` - and `evoca.resume` brings an agent back after a crash or deploy. A running agent lives in the memory of one process, so with several processes, send all requests for one `agent_id` to the same process.
 - **Rate limiting.** Each user, IP or tenant gets caps on agents, tokens and code evaluations per time window, and on concurrent turns. A turn is checked before it runs, so a denied one never reaches the LLM. See `evoca.rate_limiter`.
 - **Guards and structured output.** An `eval_guard` vets generated code before it runs; `LLMGuard` writes one from a policy in plain language. An agent's `output_schema` makes its answer a JSON object of your shape.
-- **Observability.** Evoca emits [telemetry events](src/evoca/telemetry.py) for every turn, model request and evaluation, and ships a default logger: `evoca.telemetry.attach_default_logger()`.
+- **Observability.** Evoca emits [telemetry events](https://github.com/software-mansion-labs/evoca-python/blob/main/src/evoca/telemetry.py) for every turn, model request and evaluation, and ships a default logger: `evoca.telemetry.attach_default_logger()`.
 
 ## Configuration
 
@@ -151,4 +151,4 @@ Copyright 2026, [Software Mansion](https://swmansion.com/?utm_source=git&utm_med
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License - see [LICENSE](https://github.com/software-mansion-labs/evoca-python/blob/main/LICENSE) for details.
