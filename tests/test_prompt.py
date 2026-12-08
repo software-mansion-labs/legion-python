@@ -175,6 +175,25 @@ class TestFormatting:
         assert "Available variables: `variable_0`" in text and "[... truncated" in text
         assert len(text) < 600
 
+    async def test_a_huge_value_is_cut_without_being_shown_whole(self):
+        shown = []
+
+        class Counted:
+            def __repr__(self):
+                shown.append(self)
+                return "item"
+
+        text = await self.formatted([Counted()] * 1_000_000, max_message_length=1_000)
+        assert "[item, item," in text and "[... truncated" in text
+        assert len(shown) < 1_000
+
+    async def test_plain_values_are_shown_as_python_writes_them(self):
+        value = {"a": (1,), "b": {2}, "c": [b"x", None, 1.5, True], "d": set(), "e": ()}
+        assert repr(value) in await self.formatted(value)
+        assert repr(frozenset({3})) in await self.formatted(frozenset({3}))
+        cut = await self.formatted(["x" * 100_000], max_message_length=100)
+        assert cut.count("x") <= 100 and "[... truncated" in cut
+
     async def test_a_long_string_is_shown_whole_under_the_limit(self):
         text = await self.formatted("a" * 10_000)
         assert "a" * 10_000 in text and "[... truncated" not in text

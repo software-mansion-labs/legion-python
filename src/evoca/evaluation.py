@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextvars
 import pprint
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -110,7 +110,7 @@ def format_result(evaluation: Evaluation, bindings: Any, agent: Agent) -> str:
     the code printed, and the variables now in scope, each cut to `max_message_length`."""
     config = agent.effective_config
     max_length = config.max_message_length
-    value = truncate(_show(evaluation.value), max_length)
+    value = truncate(_show(evaluation.value, max_length), max_length)
     text = f"Code executed successfully. Result:\n```\n{value}\n```\n"
 
     if evaluation.output:
@@ -122,11 +122,57 @@ def format_result(evaluation: Evaluation, bindings: Any, agent: Agent) -> str:
     return text
 
 
-def _show(value: Any) -> str:
-    shown = repr(value)
+def _show(value: Any, max_length: int | None) -> str:
+    """The value as Python writes it, laid out over lines when long. Past
+    `max_length` it is cut as it is written, so a huge value costs no more
+    than the text shown of it."""
+    if max_length is None:
+        shown = repr(value)
+    else:
+        shown = ""
+        for piece in _pieces(value, max_length):
+            shown += piece
+            if len(shown) > max_length:
+                return shown
     if len(shown) <= 100 or isinstance(value, (str, bytes, int, float)):
         return shown
     return pprint.pformat(value, width=100)
+
+
+def _pieces(value: Any, limit: int) -> Iterator[str]:
+    """`repr(value)` in pieces, for the containers code returns."""
+    if isinstance(value, (str, bytes)):
+        yield repr(value[: limit + 1])
+    elif type(value) in _BRACKETS:
+        opening, closing = _BRACKETS[type(value)]
+        if isinstance(value, (set, frozenset)) and not value:
+            yield f"{type(value).__name__}()"
+            return
+        yield opening
+        for index, item in enumerate(value):
+            if index:
+                yield ", "
+            yield from _pieces(item, limit)
+        yield "," + closing if isinstance(value, tuple) and len(value) == 1 else closing
+    elif type(value) is dict:
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                yield ", "
+            yield from _pieces(key, limit)
+            yield ": "
+            yield from _pieces(item, limit)
+        yield "}"
+    else:
+        yield repr(value)
+
+
+_BRACKETS = {
+    list: ("[", "]"),
+    tuple: ("(", ")"),
+    set: ("{", "}"),
+    frozenset: ("frozenset({", "})"),
+}
 
 
 def format_error(error: Any) -> str:
