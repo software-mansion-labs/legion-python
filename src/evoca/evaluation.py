@@ -91,7 +91,7 @@ async def _guarded(
 ) -> Evaluation:
     config = agent.effective_config
     context = guard.GuardContext(type(agent), agent.agent_id, tools)
-    verdict = await guard.review(config.eval_guard, code, context)
+    verdict = await guard.review(config.eval_guard, code, context, timeout=config.llm_timeout)
     if isinstance(verdict, guard.Deny):
         raise EvalError(f"refused by {type(config.eval_guard).__name__}: {verdict.reason}")
 
