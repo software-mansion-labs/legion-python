@@ -7,7 +7,15 @@ import json
 import pytest
 
 import evoca
-from evoca import Agent, InMemoryStore, MaxIterationsReached, MaxRetriesReached, executor, llm
+from evoca import (
+    Agent,
+    InMemoryStore,
+    MaxIterationsReached,
+    MaxRetriesReached,
+    _schema,
+    executor,
+    llm,
+)
 from evoca.guard import ALLOW, Deny
 from evoca.llm import Completion
 from evoca.messages import Message
@@ -330,7 +338,82 @@ class TestMessageLength:
             assert len(message.content) < 1000
 
 
+class TriageAgent(Agent):
+    """Triages a ticket."""
+
+    output_schema = {
+        "type": "object",
+        "properties": {"priority": {"type": "string", "enum": ["low", "high"]}},
+        "required": ["priority"],
+    }
+
+
 class TestSchema:
+    async def test_a_code_result_that_does_not_match_the_schema_is_retried(self, model):
+        model.answers(run_code("tickets = [3, 1]\nlen(tickets)"), run_code("{'priority': 'high'}"))
+        assert await evoca.execute(TriageAgent, "triage #7") == {"priority": "high"}
+        told = model.requests[1]["messages"][-1]
+        assert told.type == "error"
+        assert "does not match the output schema: the result should be object, got 2" in (
+            told.content
+        )
+
+    async def test_a_code_result_that_never_matches_runs_out_of_retries(self, model):
+        model.answers_with(lambda messages: run_code("{'priority': 'urgent'}"))
+        with pytest.raises(MaxRetriesReached):
+            await evoca.execute(TriageAgent, "triage #7", max_retries=1)
+        told = model.requests[1]["messages"][-1]
+        assert "result['priority'] should be one of ['low', 'high'], got 'urgent'" in told.content
+
+    async def test_a_returned_result_the_provider_did_not_hold_to_the_schema_is_retried(
+        self, model
+    ):
+        model.answers(reply({"priority": 3}), reply({"priority": "low"}))
+        assert await evoca.execute(TriageAgent, "triage #7") == {"priority": "low"}
+        assert len(model.requests) == 2
+
+    async def test_a_plain_text_agent_returns_the_code_value_as_it_is(self, model):
+        model.answers(run_code("[1, 2]"))
+        assert await evoca.execute(MathAgent, "list") == [1, 2]
+
+    def test_the_schema_check_follows_json_schema(self):
+        assert (
+            _schema.mismatch(True, {"type": "integer"}) == "the result should be integer, got True"
+        )
+        assert _schema.mismatch(1, {"type": ["string", "null"]}) is not None
+        assert _schema.mismatch(None, {"type": ["string", "null"]}) is None
+        assert _schema.mismatch(1.5, {"type": "number"}) is None
+        assert _schema.mismatch(True, {"enum": [1]}) is not None
+        assert _schema.mismatch({}, {"type": "object", "required": ["id"]}) == (
+            "the result is missing 'id'"
+        )
+        closed = {"type": "object", "properties": {}, "additionalProperties": False}
+        assert (
+            _schema.mismatch({"extra": 1}, closed)
+            == "the result has 'extra', which the schema does not allow"
+        )
+        assert _schema.mismatch({"extra": 1}, {"type": "object", "properties": {}}) is None
+        nested = {
+            "type": "array",
+            "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+        }
+        assert _schema.mismatch([{"id": 1}, {"id": "2"}], nested) == (
+            "result[1]['id'] should be integer, got '2'"
+        )
+        either = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+        assert _schema.mismatch(3, either) is None
+        assert (
+            _schema.mismatch([], either)
+            == "the result should match one of the anyOf schemas, got []"
+        )
+        defined = {
+            "$defs": {"tag": {"type": "string"}},
+            "type": "array",
+            "items": {"$ref": "#/$defs/tag"},
+        }
+        assert _schema.mismatch(["a", 2], defined) == "result[1] should be string, got 2"
+        assert _schema.mismatch("x", {"const": "x"}) is None
+
     async def test_a_structured_result_passes_through(self, model):
         model.answers(reply({"summary": "all good", "score": 95}))
         assert await evoca.execute(StructuredOutputAgent, "evaluate") == {

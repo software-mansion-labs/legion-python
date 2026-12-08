@@ -61,7 +61,12 @@ class Agent:
     - `config` - a dict of `evoca.Config` fields for this agent, over the
       defaults of `evoca.configure` and under the options given to `start`.
     - `output_schema` - a JSON Schema for the result the model returns.
-      Defaults to a string.
+      Defaults to a string: text from `return`, or the value of the code of
+      `eval_and_complete` as it is. A result that does not match another
+      schema is a failed step, retried like failed code. The check covers
+      `type`, `enum`, `const`, `properties`, `required`,
+      `additionalProperties`, `items`, `anyOf`, `oneOf` and `$ref`s into
+      `$defs`.
     - `action_types` - the actions the model may answer with. Defaults to all
       four; `("return", "done")` makes an agent that never runs code, and
       that refuses `eval`, so it cannot be served over MCP.

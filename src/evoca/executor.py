@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import evaluation, llm, prompt, telemetry
+from . import _schema, evaluation, llm, prompt, telemetry
 from .errors import Cancelled, EvalError, MaxIterationsReached, MaxRetriesReached
 from .messages import Message, now, truncate
 from .store import ExecutorState
@@ -157,10 +157,12 @@ async def run(
                 kind = action["action"]
                 code = action.get("code")
                 if kind == "return":
-                    return finished(action.get("result"))
-                if kind == "done":
+                    failure = _unmatched(agent, action.get("result"))
+                    if failure is None:
+                        return finished(action.get("result"))
+                elif kind == "done":
                     return finished()
-                if isinstance(code, str) and code:
+                elif isinstance(code, str) and code:
                     # Set before the run so a failed evaluation counts too: this is
                     # what a `max_evals` rate limit counts.
                     usage[-1]["evals"] = 1
@@ -173,15 +175,18 @@ async def run(
                         text = evaluation.format_result(result, bindings, agent)
                         conversation.append(Message("eval_result", text))
                         if kind == "eval_and_complete":
-                            state = ExecutorState("completing", iteration, 0)
-                        else:
-                            iteration, retries = iteration + 1, 0
-                            state = ExecutorState("awaiting_llm", iteration, 0)
-                        if checkpoint is not None:
-                            await checkpoint(conversation, bindings, state, usage)
-                        if kind == "eval_and_complete":
-                            return finished(result.value)
-                        continue
+                            failure = _unmatched(agent, result.value)
+                        if failure is None:
+                            if kind == "eval_and_complete":
+                                state = ExecutorState("completing", iteration, 0)
+                            else:
+                                iteration, retries = iteration + 1, 0
+                                state = ExecutorState("awaiting_llm", iteration, 0)
+                            if checkpoint is not None:
+                                await checkpoint(conversation, bindings, state, usage)
+                            if kind == "eval_and_complete":
+                                return finished(result.value)
+                            continue
                 else:
                     failure = f"Unexpected action: {action!r}"
 
@@ -260,6 +265,21 @@ async def _next_action(
             f"Allowed: {allowed!r}"
         )
     return action, None
+
+
+def _unmatched(agent: Agent, result: Any) -> str | None:
+    """Why a finishing result does not match the agent's `output_schema`, if it does not.
+
+    A plain-text agent's result passes as it is: text from `return`, or the
+    value of the code of `eval_and_complete`.
+    """
+    agent_class = type(agent)
+    if prompt.plain_text_output(agent_class):
+        return None
+    found = _schema.mismatch(result, agent_class.output_schema)
+    if found is None:
+        return None
+    return f"The result does not match the output schema: {found}. Finish with one that does."
 
 
 def _closed(schema: Any) -> Any:
