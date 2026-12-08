@@ -65,7 +65,32 @@ class DescribedTool(Tool):
         return len(items)
 
 
+class LookupMixin:
+    def find(self, name):
+        """Finds a record by its name."""
+        return name
+
+
+class HiddenBase(Tool):
+    def _connect(self):
+        return "connected"
+
+
+class RecordsTool(LookupMixin, HiddenBase):
+    """Records of the shop."""
+
+    def count(self):
+        return 1
+
+
 class TestDefinition:
+    def test_methods_a_tool_inherits_are_described_with_it(self):
+        assert sorted(functions(RecordsTool())) == ["count", "find"]
+        source = RecordsTool().description()
+        assert source.startswith("class RecordsTool(LookupMixin, HiddenBase):")
+        assert "class LookupMixin:" in source and "Finds a record by its name." in source
+        assert "class HiddenBase" not in source
+
     def test_the_description_defaults_to_the_class_source(self):
         source = SourceTool().description()
         assert source.startswith("class SourceTool(Tool):")
