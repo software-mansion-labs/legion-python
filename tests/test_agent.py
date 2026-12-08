@@ -24,10 +24,33 @@ from evoca import (
     RateLimitExceeded,
     Rule,
     Text,
+    Tool,
 )
-from evoca.store import ConversationState, Payload
+from evoca.agent import class_name
+from evoca.messages import Message
+from evoca.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply, run_code
 from tests.support import MathAgent, RecordingStore, VaultAgent, wait_until
+
+
+class GateTool(Tool):
+    """Tells the test when an evaluation is under way, then holds it there."""
+
+    entered = None
+
+    async def hold(self):
+        GateTool.entered.set()
+        await asyncio.sleep(30)
+
+
+class GateAgent(Agent):
+    """Agent whose evaluations can be caught mid-way."""
+
+    tools = [GateTool]
+
+
+async def hang(messages):
+    await asyncio.sleep(30)
 
 
 class ConversationBindingsAgent(Agent):
@@ -750,6 +773,17 @@ class TestLifecycle:
         await agent.wait()
         assert evoca.lookup(agent.agent_id) is None
 
+    async def test_queued_callers_learn_why_the_agent_stopped(self, model):
+        model.answers(reply("Paris"))
+        store = RecordingStore()
+        agent = await evoca.start(MathAgent, store=store, agent_id="a")
+        store.fail_saves = True
+        first = asyncio.create_task(agent.call("1"))
+        second = asyncio.create_task(agent.call("2"))
+        for call in (first, second):
+            with pytest.raises(OSError, match="the store is down"):
+                await call
+
     async def test_async_with_stops_the_agent(self, model):
         model.answers(reply("ok"))
         async with await evoca.start(MathAgent) as agent:
@@ -799,6 +833,121 @@ class TestLifecycle:
         assert await evoca.execute(MathAgent, "two", store=store, agent_id="a") == "second"
         assert agent.running
         assert len([message for message in agent.messages if message.type == "user"]) == 2
+
+
+class TestAbandonedTurns:
+    async def test_a_turn_given_up_on_keeps_the_usage_it_spent(self, model):
+        store = evoca.InMemoryStore()
+
+        def answer(messages):
+            if sum(1 for message in messages if message.type == "assistant") < 2:
+                return continue_with("1", total_tokens=20_000)
+            return hang(messages)
+
+        model.answers_with(answer)
+        run = asyncio.create_task(evoca.execute(MathAgent, "hi", store=store, agent_id="chat"))
+        await wait_until(lambda: len(model.requests) == 3)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        await wait_until(lambda: evoca.lookup("chat") is None)
+        payload = await store.get("chat")
+        assert sum(entry.get("total_tokens", 0) for entry in payload.usage) == 40_000
+        assert sum(entry.get("evals", 0) for entry in payload.usage) == 2
+        assert {entry["message_index"] for entry in payload.usage} == {None}
+
+    async def test_a_turn_cancelled_on_purpose_is_not_finished_again(self, model):
+        store = evoca.InMemoryStore()
+        model.answers(hang)
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        agent.cast("send the email")
+        await wait_until(lambda: len(model.requests) == 1)
+        agent.cancel()
+        await agent.wait()
+        assert (await store.get("chat")).status == "idle"
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        await (await evoca.resume("chat", store=store)).stop()
+        assert len(model.requests) == 1
+
+    async def test_a_turn_its_process_never_finished_is_left_for_recovery(self, model):
+        store = evoca.InMemoryStore()
+        model.answers(hang)
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        agent.cast("send the email")
+        await wait_until(lambda: len(model.requests) == 1)
+        # What an event loop that shuts down does, unlike Agent.cancel().
+        agent._task.cancel()
+        await agent.wait()
+        assert (await store.get("chat")).status == "running"
+
+    async def test_a_normal_start_over_an_interrupted_turn_leaves_it_behind(self, model):
+        store = evoca.InMemoryStore()
+        limit = RateLimit(
+            limiter=evoca.InMemoryRateLimiter(store),
+            rules=[Rule({"user": "u1"}, Policy(window_seconds=60, max_running_agents=1))],
+        )
+        interrupted = ConversationState(
+            (Message("user", "interrupted"),), executor_state=ExecutorState("awaiting_llm", 1, 0)
+        )
+        await store.save(
+            Payload(
+                agent_id="chat-a",
+                agent_class=class_name(MathAgent),
+                status="running",
+                ratelimit_metadata={"user": "u1"},
+                conversation_state=interrupted,
+            )
+        )
+        chat_a = await evoca.start(MathAgent, store=store, agent_id="chat-a", rate_limit=limit)
+        payload = await store.get("chat-a")
+        assert payload.status == "idle"
+        assert payload.conversation_state.executor_state is None
+        assert [message.content for message in payload.conversation_state.messages] == [
+            "interrupted"
+        ]
+        model.answers(reply("ok"))
+        assert await evoca.execute(MathAgent, "hi", store=store, rate_limit=limit) == "ok"
+        await chat_a.stop()
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+
+    async def test_an_eval_cancelled_mid_way_keeps_its_usage_and_frees_its_slot(self):
+        GateTool.entered = asyncio.Event()
+        store = evoca.InMemoryStore()
+        policy = Policy(window_seconds=60, max_running_agents=1, max_evals=10)
+        limit = RateLimit(
+            limiter=evoca.InMemoryRateLimiter(store), rules=[Rule({"user": "u1"}, policy)]
+        )
+        agent = await evoca.start(GateAgent, store=store, agent_id="gate", rate_limit=limit)
+        evaluation = asyncio.create_task(agent.eval("await GateTool.hold()"))
+        await asyncio.wait_for(GateTool.entered.wait(), 5)
+        agent.cancel()
+        with pytest.raises(NotRunning):
+            await evaluation
+        payload = await store.get("gate")
+        assert payload.status == "idle"
+        assert [entry["evals"] for entry in payload.usage] == [1]
+
+    async def test_reopening_a_conversation_keeps_when_it_started(self, model):
+        store = evoca.InMemoryStore()
+        limit = RateLimit(
+            limiter=evoca.InMemoryRateLimiter(store),
+            rules=[Rule({"user": "u1"}, Policy(window_seconds=86400, max_agents=1))],
+        )
+        yesterday = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1, hours=1)
+        await store.save(
+            Payload(
+                agent_id="chat-a",
+                agent_class=class_name(MathAgent),
+                status="idle",
+                started_at=yesterday,
+                ratelimit_metadata={"user": "u1"},
+            )
+        )
+        chat_b = await evoca.start(MathAgent, store=store, agent_id="chat-b", rate_limit=limit)
+        await evoca.start(MathAgent, store=store, agent_id="chat-a", rate_limit=limit)
+        assert (await store.get("chat-a")).started_at == yesterday
+        model.answers(reply("ok"))
+        assert await chat_b.call("hi") == "ok"
 
 
 class TestRateLimiting:

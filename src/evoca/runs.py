@@ -105,10 +105,12 @@ async def resume(agent_id: str, **options: Any) -> Agent:
     """Brings a stored conversation back as a running agent.
 
     Reads the conversation to learn its agent class, then starts that class
-    under the same id. If the conversation stopped mid-turn, the agent first
-    finishes that turn in the background: from a saved checkpoint when the
-    store keeps them, or from the user's message with nothing after it. If a
-    running agent already owns the id, that agent is returned.
+    under the same id. If a turn of the conversation was interrupted - its
+    row left `running`, as a crash leaves it - the agent first finishes that
+    turn in the background: from a saved checkpoint when the store keeps
+    them, or from the user's message with nothing after it. A turn stopped on
+    purpose, with `Agent.cancel`, is not run again. If a running agent
+    already owns the id, that agent is returned.
 
     `options` are those of `start`. Rate-limit rules and the vault are not
     stored, so pass `rate_limit` and `vault` again. Raises `NotResumable`

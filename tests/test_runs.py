@@ -37,6 +37,11 @@ def last_user(messages):
     return next(message.content for message in reversed(messages) if message.type == "user")
 
 
+def crash_process(agent):
+    """Ends the agent mid-turn as a crash or a shutdown does, without `Agent.cancel`."""
+    agent._task.cancel()
+
+
 def interrupted(agent_id, agent=RecoveryAgent, **changes):
     payload = Payload(
         agent_id=agent_id,
@@ -246,6 +251,32 @@ class TestRecover:
         assert payload.conversation_state.messages[-1].type == "assistant"
         assert evoca.lookup("a") is None
 
+    async def test_a_message_sent_meanwhile_waits_for_the_recovered_turn(self, model):
+        store = InMemoryStore()
+        await store.save(interrupted("chat-x", MathAgent))
+        gate = asyncio.Event()
+
+        async def answer(messages):
+            await gate.wait()
+            return reply(f"answer to {last_user(messages)}")
+
+        model.answers_with(answer)
+        recovery = asyncio.create_task(evoca.recover("chat-x", store=store))
+        await wait_until(lambda: len(model.requests) == 1)
+        assert evoca.lookup("chat-x") is None
+        answer_task = asyncio.create_task(
+            evoca.execute(MathAgent, "second question", store=store, agent_id="chat-x")
+        )
+        await asyncio.sleep(0)
+        gate.set()
+        assert await answer_task == "answer to second question"
+        await recovery
+        messages = (await store.get("chat-x")).conversation_state.messages
+        assert [message.content for message in messages if message.type == "user"] == [
+            "recover me",
+            "second question",
+        ]
+
     async def test_refuses_while_an_agent_owns_the_id(self):
         store = InMemoryStore()
         agent = await evoca.start(MathAgent, store=store, agent_id="a")
@@ -289,7 +320,7 @@ class TestRecover:
         agent = await evoca.start(MathAgent, store=store, agent_id="a")
         agent.cast("compute")
         await crashed.wait()
-        agent.cancel()
+        crash_process(agent)
         await agent.wait()
         assert (await store.get("a")).status == "running"
 
@@ -311,7 +342,7 @@ class TestRecover:
         await agent.eval("x = 1")
         agent.cast("compute")
         await crashed.wait()
-        agent.cancel()
+        crash_process(agent)
         await agent.wait()
 
         await evoca.recover("a", store=store)
@@ -332,7 +363,7 @@ class TestRecover:
         await agent.eval("x = 1")
         agent.cast("compute")
         await crashed.wait()
-        agent.cancel()
+        crash_process(agent)
         await agent.wait()
 
         restarted = await evoca.start(MathAgent, store=store, agent_id="a")

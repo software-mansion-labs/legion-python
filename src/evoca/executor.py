@@ -117,6 +117,8 @@ async def run(
     bindings: Any,
     executor_state: ExecutorState | None = None,
     checkpoint: Checkpoint | None = None,
+    *,
+    usage: list[dict[str, Any]] | None = None,
 ) -> Turn:
     """Runs the loop over `messages`, which end with what the model must answer.
 
@@ -124,11 +126,13 @@ async def run(
     under its saved counters, `"completing"` without another model request.
     `checkpoint`, when given, is awaited after every eval result and
     recoverable error with the state to continue from; if it raises, the turn
-    stops there, before the next model request.
+    stops there, before the next model request. `usage`, when given, is the
+    list the turn's usage entries are appended to as they arrive, so the
+    caller still has them when the turn is cut short.
     """
     config = agent.effective_config
     conversation = list(messages)
-    usage: list[dict[str, Any]] = []
+    usage = [] if usage is None else usage
     iteration = retries = 0
 
     if executor_state is not None:
