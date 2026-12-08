@@ -57,6 +57,35 @@ class TokenAgent(Agent):
     tools = [TokenTool]
 
 
+class HoldTool(Tool):
+    """Holds its evaluation open for a moment and counts how many do at once."""
+
+    running = 0
+    most = 0
+
+    async def hold(self):
+        HoldTool.running += 1
+        HoldTool.most = max(HoldTool.most, HoldTool.running)
+        try:
+            await asyncio.sleep(0.1)
+        finally:
+            HoldTool.running -= 1
+
+
+class HoldAgent(Agent):
+    """Agent whose evaluations take a moment."""
+
+    tools = [HoldTool]
+
+
+class SlowStore(RecordingStore):
+    """A store that takes a moment to answer, as one over a network does."""
+
+    async def get(self, agent_id):
+        await asyncio.sleep(0.01)
+        return await super().get(agent_id)
+
+
 class ConfiguredAgent(Agent):
     """Agent with a short sandbox timeout and per-call variables."""
 
@@ -323,6 +352,54 @@ class TestAnonymousSessions:
         request_token.set("read-only")
         assert "'read-only'" in await server.repl("TokenTool.token()", session())
 
+    async def test_a_stopped_agent_is_forgotten_with_its_session(self):
+        server = math_server(session=lambda context: {"idle_timeout": 0.05})
+        await server.repl("1", session())
+        await asyncio.wait_for(server.anonymous_agent("session-1").wait(), 1)
+        await asyncio.sleep(0)
+        assert server._anonymous == {}
+
+    async def test_concurrent_first_calls_of_a_session_share_one_agent(self):
+        server = math_server(session=lambda context: {"store": SlowStore()})
+        await asyncio.gather(*(server.repl(f"x{index} = {index}", session()) for index in range(3)))
+        assert "```\n3\n```" in await server.repl("x0 + x1 + x2", session())
+        assert len(evoca.agent._agents) == 1
+
+    async def test_anonymous_agents_are_saved_only_to_a_store_session_names(self):
+        configured = RecordingStore()
+        evoca.configure(store=configured)
+        await math_server().repl("x = 1", session("first"))
+        assert configured.writes == []
+        named = RecordingStore()
+        await math_server(session=lambda context: {"store": named}).repl("x = 1", session("second"))
+        assert named.writes and configured.writes == []
+
+    async def test_usage_limits_on_an_anonymous_agent_need_the_limiters_store(self):
+        limiter = evoca.InMemoryRateLimiter()
+        rule = Rule({"ip": "203.0.113.42"}, Policy(window_seconds=60, max_evals=1))
+
+        def pick(context, store=None):
+            options = {"rate_limit": RateLimit(limiter=limiter, rules=[rule])}
+            return {**options, "store": store} if store else options
+
+        with pytest.raises(ValueError, match="need the agent's store to be the limiter's"):
+            await math_server(session=pick).repl("1", session("first"))
+        limited = math_server(session=lambda context: pick(context, limiter.store))
+        await limited.repl("1", session("second"))
+        with pytest.raises(EvalError, match=r"Rate limit exceeded \(max_evals\)"):
+            await limited.repl("2", session("second"))
+
+    async def test_evaluations_past_the_cap_wait_for_a_free_slot(self):
+        HoldTool.running = HoldTool.most = 0
+        server = MCPServer(HoldAgent, name="hold", version="1", max_concurrent_evaluations=2)
+        await asyncio.gather(
+            *(
+                server.repl("await HoldTool.hold()", session(f"session-{index}"))
+                for index in range(5)
+            )
+        )
+        assert HoldTool.most == 2
+
     async def test_anonymous_agents_default_to_a_thirty_minute_idle_timeout(self):
         server = math_server()
         await server.repl("1", session())
@@ -560,6 +637,35 @@ async def with_headers(url: str, headers: dict[str, str]):
         yield client
 
 
+def modern_call(url: str, code: str, session_id: str | None) -> tuple[int, str]:
+    """A `repl` call on the 2026-07-28 revision, which the SDK serves without a session check."""
+    version = "2026-07-28"
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "repl",
+            "arguments": {"code": code},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    }
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": version,
+        "mcp-method": "tools/call",
+        "mcp-name": "repl",
+    }
+    if session_id is not None:
+        headers["mcp-session-id"] = session_id
+    response = httpx2.post(url, content=json.dumps(body), headers=headers, timeout=10)
+    return response.status_code, response.text
+
+
 def text_of(result) -> str:
     return result.content[0].text
 
@@ -636,6 +742,56 @@ class TestOverHttp:
             assert other.is_error and "NameError" in text_of(other)
             assert len(server._anonymous) == 2
         await wait_until(lambda: server._anonymous == {} and evoca.agent._agents == {})
+
+    async def test_a_session_id_the_sdk_did_not_check_reaches_no_sessions_agent(self, serve):
+        sessions = []
+
+        def pick(context):
+            sessions.append(context.session_id)
+            return {}
+
+        server = math_server(session=pick)
+        url = await serve(server, json_response=True)
+        async with Client(url) as client:
+            await client.call_tool("repl", {"code": "secret = 'alice'"})
+            [alice] = sessions
+            status, text = await asyncio.to_thread(modern_call, url, "secret", alice)
+            assert status == 200 and "NameError" in text and "'alice'" not in text
+            for index in range(3):
+                await asyncio.to_thread(modern_call, url, "y = 1", f"made-up-{index}")
+            assert sessions[1:] == [None] * 4
+            assert list(server._anonymous) == [alice]
+
+    async def test_a_delete_the_sdk_refuses_leaves_the_session_running(self, serve):
+        from mcp.server.auth.provider import AccessToken
+        from mcp.server.auth.settings import AuthSettings
+
+        class Verifier:
+            async def verify_token(self, token):
+                if token != "good-token":
+                    return None
+                return AccessToken(token=token, client_id="client", scopes=["repl"], subject="judy")
+
+        sessions = []
+        server = math_server(session=lambda context: sessions.append(context.session_id) or {})
+        url = await serve(
+            server,
+            token_verifier=Verifier(),
+            auth=AuthSettings(
+                issuer_url="https://auth.example.com",
+                resource_server_url="http://127.0.0.1/mcp",
+                required_scopes=["repl"],
+                validate_token_resource=False,
+            ),
+        )
+        async with with_headers(url, {"authorization": "Bearer good-token"}) as client:
+            await client.call_tool("repl", {"code": "x = 1"})
+            refused = await asyncio.to_thread(
+                httpx2.delete, url, headers={"mcp-session-id": sessions[0]}, timeout=5
+            )
+            assert refused.status_code == 401
+            assert server.anonymous_agent(sessions[0]) is not None
+            assert "```\n1\n```" in text_of(await client.call_tool("repl", {"code": "x"}))
 
     async def test_tools_read_what_session_put_in_the_vault(self, serve):
         seen = []
