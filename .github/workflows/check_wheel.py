@@ -1,0 +1,35 @@
+"""Checks an installed evoca wheel: the sandbox calls a tool, and the core
+imports no optional dependency. With --extras, every extra's module imports."""
+
+import asyncio
+import importlib
+import importlib.metadata
+import pathlib
+import sys
+
+import evoca
+from evoca import Tool
+from evoca.sandbox import PythonSandbox
+
+assert "site-packages" in pathlib.Path(evoca.__file__).parts, evoca.__file__
+
+
+class Numbers(Tool):
+    "Arithmetic"
+
+    def double(self, number: int) -> int:
+        "Twice the number"
+        return number * 2
+
+
+result = asyncio.run(PythonSandbox().execute("Numbers.double(21)", [Numbers()]))
+assert result.value == 42, result
+
+optional = sorted({"asyncpg", "mcp", "openai"} & sys.modules.keys())
+assert not optional, f"the core imported optional dependencies: {optional}"
+
+if "--extras" in sys.argv[1:]:
+    for module in ("evoca.mcp", "evoca.postgres", "evoca.llm.openai", "evoca.tools"):
+        importlib.import_module(module)
+
+print(f"evoca {importlib.metadata.version('evoca')}: checked with {sys.argv[1:] or 'no extras'}")
