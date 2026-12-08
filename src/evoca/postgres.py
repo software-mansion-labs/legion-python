@@ -13,10 +13,16 @@ what the store wrote. Both take a `table` name, `evoca_agents` by default;
 give them the same one. Needs the `postgres` extra:
 `pip install "evoca[postgres]"`.
 
-`migrate` creates the table and is safe to run on every start: it applies
-only the schema versions the table has not seen, and records the version in
-the table's comment. To run the statements through a migration tool of your
-own, take them from `migration_sql`.
+`migrate` creates the table and is safe to run on every start, from every
+process at once: it applies only the schema versions the table has not seen,
+and records the version in the table's comment. To run the statements
+through a migration tool of your own, take them from `migration_sql`.
+
+Several processes may share the table, but each conversation is served by
+one process at a time: send every request for an `agent_id` to the same
+process, as Evoca keeps the running agent in memory. Recovery is the
+exception it handles itself: `PostgresStore.claim` makes sure that when
+every process recovers interrupted turns on boot, each turn runs in one.
 
 The table has a trigger that sends the row's `agent_id` on the channel named
 after the table on every insert or update, so a consumer can follow
@@ -25,11 +31,13 @@ conversations with `LISTEN` instead of polling.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime
 import json
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .errors import RateLimitExceeded
@@ -49,8 +57,8 @@ _COLUMNS = (
     "status",
     "started_at",
     "conversation_state",
-    "usage",
-    "ratelimit_metadata",
+    "usage::text[] AS usage",
+    "ratelimit_metadata::text AS ratelimit_metadata",
 )
 
 
@@ -95,17 +103,24 @@ def migration_sql(table: str = DEFAULT_TABLE) -> list[str]:
 
 async def migrated_version(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> int:
     """The schema version the table is at, or 0 when it does not exist."""
-    comment = await pool.fetchval(
-        "SELECT obj_description(to_regclass($1), 'pg_class')", _identifier(table)
-    )
-    return int(comment) if comment and comment.isdigit() else 0
+    return await _version(pool, table)
 
 
 async def migrate(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> None:
-    """Creates or upgrades the table. Does nothing when it is at the current version."""
+    """Creates or upgrades the table. Does nothing when it is at the current version.
+
+    Processes migrating at once take turns, and those after the first find
+    the table migrated.
+    """
     if await migrated_version(pool, table) >= CURRENT_VERSION:
         return
     async with pool.acquire() as connection, connection.transaction():
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            f"evoca_migrate:{_identifier(table)}",
+        )
+        if await _version(connection, table) >= CURRENT_VERSION:
+            return
         for statement in migration_sql(table):
             await connection.execute(statement)
 
@@ -128,6 +143,8 @@ class PostgresStore:
     one row per conversation, upserted on every save. Usage is a `jsonb[]`
     with one element per request. The row's `status` flips to `'running'`
     when a turn starts and back to `'idle'` when it completes.
+
+    Serve each conversation from one process at a time; see `evoca.postgres`.
     """
 
     def __init__(
@@ -156,6 +173,29 @@ class PostgresStore:
         )
         return [_payload(row) for row in rows]
 
+    @contextlib.asynccontextmanager
+    async def claim(self, agent_id: str) -> AsyncIterator[bool]:
+        """Claims `agent_id` for this process while the block runs, and yields
+        whether it got the claim: `False` while another process holds it.
+
+        `evoca.recover` runs an interrupted turn only under a claim, so
+        processes recovering on boot at once run each turn once. The claim is
+        a Postgres advisory lock and holds one connection of the pool until
+        the block ends, or the process dies.
+        """
+        async with self.pool.acquire() as connection:
+            key = f"{self.table}:{agent_id}"
+            claimed = await connection.fetchval(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key
+            )
+            try:
+                yield claimed
+            finally:
+                if claimed:
+                    await connection.execute(
+                        "SELECT pg_advisory_unlock(hashtextextended($1, 0))", key
+                    )
+
     async def save(self, payload: Payload) -> None:
         if not isinstance(payload, Payload) or not _storable_id(payload.agent_id):
             raise TypeError(f"expected a Payload with a text agent_id, got: {payload!r}")
@@ -166,7 +206,10 @@ class PostgresStore:
             "parent_agent_id": ("text", payload.parent_agent_id),
             "status": ("text", payload.status),
             "started_at": ("timestamptz", payload.started_at),
-            "conversation_state": ("bytea", state.dumps() if state is not None else None),
+            "conversation_state": (
+                "bytea",
+                await asyncio.to_thread(state.dumps) if state is not None else None,
+            ),
             "usage": (
                 "jsonb[]",
                 None if payload.usage is None else [_json(entry) for entry in payload.usage],
@@ -180,7 +223,7 @@ class PostgresStore:
         columns = ["agent_id", *given, "updated_at"]
         placeholders = [
             "$1",
-            *(f"${index}::{kind}" for index, (kind, _) in enumerate(given.values(), 2)),
+            *(f"${index}::{_cast(kind)}" for index, (kind, _) in enumerate(given.values(), 2)),
             "now()",
         ]
         updates = ", ".join(f"{name} = EXCLUDED.{name}" for name in columns[1:])
@@ -217,7 +260,8 @@ class PostgresRateLimiter:
 
     A running row counts only while its agent is alive in this process, so a
     turn interrupted by a crash does not hold a slot forever. Agents mid-turn
-    in other processes are therefore not counted towards `max_running_agents`.
+    in other processes are therefore not counted towards `max_running_agents`:
+    it caps each process, not the deploy.
     """
 
     def __init__(self, pool: asyncpg.Pool, *, table: str = DEFAULT_TABLE) -> None:
@@ -243,7 +287,8 @@ class PostgresRateLimiter:
             if mark_running:
                 await connection.execute(
                     f"INSERT INTO {self.table} (agent_id, ratelimit_metadata, started_at, status) "
-                    "VALUES ($1, $2::jsonb, now(), 'running') ON CONFLICT (agent_id) DO UPDATE "
+                    "VALUES ($1, $2::text::jsonb, now(), 'running') "
+                    "ON CONFLICT (agent_id) DO UPDATE "
                     "SET ratelimit_metadata = EXCLUDED.ratelimit_metadata, status = 'running'",
                     agent_id,
                     _json(metadata),
@@ -251,7 +296,7 @@ class PostgresRateLimiter:
             else:
                 await connection.execute(
                     f"INSERT INTO {self.table} AS agent (agent_id, ratelimit_metadata, started_at) "
-                    "VALUES ($1, $2::jsonb, now()) ON CONFLICT (agent_id) DO UPDATE "
+                    "VALUES ($1, $2::text::jsonb, now()) ON CONFLICT (agent_id) DO UPDATE "
                     "SET ratelimit_metadata = EXCLUDED.ratelimit_metadata "
                     "WHERE agent.ratelimit_metadata IS DISTINCT FROM EXCLUDED.ratelimit_metadata",
                     agent_id,
@@ -296,14 +341,14 @@ class PostgresRateLimiter:
         if policy.max_agents is not None:
             usage["agents"] = await connection.fetchval(
                 f"SELECT count(*) FROM {self.table} "
-                "WHERE ratelimit_metadata @> $1::jsonb AND started_at >= $2",
+                "WHERE ratelimit_metadata @> $1::text::jsonb AND started_at >= $2",
                 encoded,
                 cutoff,
             )
         if policy.max_running_agents is not None:
             rows = await connection.fetch(
                 f"SELECT agent_id FROM {self.table} "
-                "WHERE ratelimit_metadata @> $1::jsonb AND status = 'running'",
+                "WHERE ratelimit_metadata @> $1::text::jsonb AND status = 'running'",
                 encoded,
             )
             usage["running"] = sum(1 for row in rows if lookup(row["agent_id"]) is not None)
@@ -320,7 +365,7 @@ class PostgresRateLimiter:
             usage[name] = await connection.fetchval(
                 f"SELECT coalesce(sum((entry->>$2::text)::numeric), 0)::bigint "
                 f"FROM {self.table} AS agent, unnest(agent.usage) AS entry "
-                "WHERE agent.ratelimit_metadata @> $1::jsonb "
+                "WHERE agent.ratelimit_metadata @> $1::text::jsonb "
                 "AND (entry->>'at')::numeric >= $3 AND agent.updated_at >= $4",
                 encoded,
                 key,
@@ -328,6 +373,13 @@ class PostgresRateLimiter:
                 cutoff,
             )
         return usage
+
+
+async def _version(database: Any, table: str) -> int:
+    comment = await database.fetchval(
+        "SELECT obj_description(to_regclass($1), 'pg_class')", _identifier(table)
+    )
+    return int(comment) if comment and comment.isdigit() else 0
 
 
 def _policy(rule: Rule) -> Policy:
@@ -349,6 +401,11 @@ def _payload(row: Any) -> Payload:
         usage=[json.loads(entry) for entry in row["usage"]],
         ratelimit_metadata=json.loads(metadata) if metadata is not None else None,
     )
+
+
+def _cast(kind: str) -> str:
+    # JSON goes over the wire as text, so a jsonb codec on the pool cannot encode it twice.
+    return {"jsonb": "text::jsonb", "jsonb[]": "text[]::jsonb[]"}.get(kind, kind)
 
 
 def _json(value: Any) -> str:

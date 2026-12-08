@@ -67,6 +67,20 @@ class VaultTool(Tool):
         return vault.get("token")
 
 
+class ChargeTool(Tool):
+    """Charges an order: a side effect that must happen once."""
+
+    def charge(self):
+        print("charged", flush=True)
+        return "charged"
+
+
+class ChargeAgent(Agent):
+    """An agent whose turn charges an order."""
+
+    tools = [ChargeTool]
+
+
 class MathAgent(Agent):
     """An agent that does math."""
 

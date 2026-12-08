@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -139,17 +140,32 @@ async def recover(agent_id: str, **options: Any) -> None:
     agent's own model under way. The turn is not rate limited: it finishes
     work that was already allowed.
 
-    Raises `NotRecoverable` for anything else, `AlreadyStarted` when a running
-    agent owns the id, and whatever made the temporary agent fail.
+    With a store that has a `claim` method, as `PostgresStore` does, the
+    turn runs under the claim, so processes recovering at once run it once.
+
+    Raises `NotRecoverable` for anything else and when another process holds
+    the claim, `AlreadyStarted` when a running agent owns the id, and
+    whatever made the temporary agent fail.
     """
     store = _store(options, "recover")
-    payload = await store.get(valid_agent_id(agent_id))
-    agent_class = _recoverable(payload)
-    if agent_class is None:
-        raise NotRecoverable(f"no interrupted turn of a root agent is stored under {agent_id!r}")
-    options = {"rate_limit": RateLimit(rules=[]), **options, "agent_id": agent_id, "store": store}
-    agent = await start(agent_class, **options, _mode="recover")
-    await agent.wait()
+    agent_id = valid_agent_id(agent_id)
+    claim = getattr(store, "claim", None)
+    async with claim(agent_id) if claim else contextlib.nullcontext(True) as claimed:
+        if not claimed:
+            raise NotRecoverable(f"another process is recovering {agent_id!r}")
+        agent_class = _recoverable(await store.get(agent_id))
+        if agent_class is None:
+            raise NotRecoverable(
+                f"no interrupted turn of a root agent is stored under {agent_id!r}"
+            )
+        options = {
+            "rate_limit": RateLimit(rules=[]),
+            **options,
+            "agent_id": agent_id,
+            "store": store,
+        }
+        agent = await start(agent_class, **options, _mode="recover")
+        await agent.wait()
 
 
 async def recover_interrupted(
@@ -159,10 +175,11 @@ async def recover_interrupted(
 
     Reads the `scan_limit` most recent conversations of every store, recovers
     the ones `recover` accepts with at most `concurrency` under way at once,
-    and returns the ids it finished. A run that cannot be recovered is logged
-    and skipped. Call it once, after the stores are ready:
+    and returns the ids it finished. A turn another process recovered first is
+    skipped, and a run that fails is logged and skipped. Call it once, after
+    the stores are ready, and keep the task so it is not collected:
 
-        asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
+        recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
     """
     found = [
         (store, payload.agent_id)
@@ -176,6 +193,8 @@ async def recover_interrupted(
         async with slots:
             try:
                 await recover(agent_id, store=store)
+            except NotRecoverable:
+                return None
             except Exception as error:
                 _logger.warning("could not recover %r: %r", agent_id, error)
                 return None

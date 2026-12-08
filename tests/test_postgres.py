@@ -12,7 +12,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import json
 import os
+import pathlib
+import sys
+import threading
 import time
 import uuid
 
@@ -20,7 +24,7 @@ import asyncpg
 import pytest
 
 import evoca
-from evoca import Policy, RateLimit, RateLimited, RateLimitExceeded, Rule
+from evoca import NotRecoverable, Policy, RateLimit, RateLimited, RateLimitExceeded, Rule
 from evoca.messages import Message
 from evoca.postgres import (
     CURRENT_VERSION,
@@ -236,6 +240,18 @@ class TestStore:
         listed = [payload.agent_id for payload in await store.list(2)]
         assert listed == [first, second]
 
+    async def test_a_save_encodes_the_conversation_off_the_event_loop(self, store, monkeypatch):
+        threads = []
+        encode = ConversationState.dumps
+
+        def dumps(state):
+            threads.append(threading.current_thread())
+            return encode(state)
+
+        monkeypatch.setattr(ConversationState, "dumps", dumps)
+        await store.save(Payload(new_id(), conversation_state=ConversationState()))
+        assert threads and threading.main_thread() not in threads
+
     async def test_every_save_notifies_the_tables_channel(self, store, pool):
         async with listening(pool) as received:
             agent_id = new_id()
@@ -301,6 +317,90 @@ class TestStore:
         assert completed.conversation_state.executor_state is None
 
 
+class TestJsonCodec:
+    async def test_a_pool_that_decodes_json_reads_and_counts_what_the_store_wrote(
+        self, database, identities
+    ):
+        async def init(connection):
+            await connection.set_type_codec(
+                "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+            )
+
+        pool = await asyncpg.create_pool(
+            database=database, init=init, min_size=1, max_size=2, **CONNECTION
+        )
+        try:
+            store, limiter = PostgresStore(pool), PostgresRateLimiter(pool)
+            agent_id = new_id()
+            rules = [Rule(identities["ip"], policy(max_tokens=1000))]
+            await limiter.enforce(agent_id, rules)
+            usage = [{"total_tokens": 5000, "at": now_milliseconds()}]
+            await store.save(Payload(agent_id=agent_id, usage=usage))
+            payload = await store.get(agent_id)
+            assert payload.usage == usage and payload.ratelimit_metadata == identities["ip"]
+            with pytest.raises(RateLimitExceeded):
+                await limiter.enforce(agent_id, rules)
+        finally:
+            await pool.close()
+
+
+class TestRecoveryAcrossProcesses:
+    async def test_a_turn_another_process_has_claimed_is_left_to_it(self, store, database, model):
+        agent_id = new_id()
+        await store.save(
+            Payload(
+                agent_id=agent_id,
+                agent_class=evoca.agent.class_name(MathAgent),
+                status="running",
+                conversation_state=ConversationState((Message("user", "charge it"),)),
+            )
+        )
+        other_process = await asyncpg.create_pool(
+            database=database, min_size=1, max_size=1, **CONNECTION
+        )
+        try:
+            async with PostgresStore(other_process).claim(agent_id) as claimed:
+                assert claimed
+                with pytest.raises(NotRecoverable, match="another process"):
+                    await evoca.recover(agent_id, store=store)
+                assert await evoca.recover_interrupted([store], scan_limit=1) == []
+        finally:
+            await other_process.close()
+        assert model.requests == []
+
+    async def test_two_workers_booting_at_once_run_an_interrupted_turn_once(self, pool):
+        table = f"recovery_{uuid.uuid4().hex[:12]}"
+        await migrate(pool, table)
+        try:
+            store = PostgresStore(pool, table=table)
+            await store.save(
+                Payload(
+                    agent_id="order-7",
+                    agent_class="tests.support.ChargeAgent",
+                    status="running",
+                    conversation_state=ConversationState((Message("user", "charge order 7"),)),
+                )
+            )
+            project = pathlib.Path(__file__).parent.parent
+            workers = [
+                await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-m",
+                    "tests.recovery_worker",
+                    table,
+                    cwd=project,
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                for _ in range(2)
+            ]
+            outputs = [(await worker.communicate())[0].decode() for worker in workers]
+            assert [worker.returncode for worker in workers] == [0, 0], outputs
+            assert sum(output.count("charged\n") for output in outputs) == 1, outputs
+            assert (await store.get("order-7")).status == "idle"
+        finally:
+            await rollback(pool, table)
+
+
 class TestMigration:
     async def test_can_be_rolled_back_reapplied_and_rerun(self, pool):
         table = f"migration_{uuid.uuid4().hex[:12]}"
@@ -327,6 +427,20 @@ class TestMigration:
             assert await PostgresStore(pool).get("a") is None
         finally:
             await rollback(pool, table)
+
+    async def test_processes_migrating_at_once_all_succeed(self, database):
+        table = f"migration_{uuid.uuid4().hex[:12]}"
+        pools = [
+            await asyncpg.create_pool(database=database, min_size=1, max_size=1, **CONNECTION)
+            for _ in range(4)
+        ]
+        try:
+            await asyncio.gather(*(migrate(each, table) for each in pools))
+            assert await migrated_version(pools[0], table) == CURRENT_VERSION
+        finally:
+            await rollback(pools[0], table)
+            for each in pools:
+                await each.close()
 
     def test_table_names_are_checked(self):
         for name in ("agents; DROP TABLE users", "Agents", "", "1st"):

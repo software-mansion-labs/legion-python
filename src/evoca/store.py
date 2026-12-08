@@ -157,7 +157,10 @@ class Store(Protocol):
     """Where conversations are kept. Implement these three methods.
 
     A store may also set `persistence_frequency = "step"` to be saved at every
-    step of a turn rather than at its start and end.
+    step of a turn rather than at its start and end, and one that several
+    processes share may define `claim(agent_id)`: an async context manager
+    yielding whether this process got the id, which `evoca.recover` runs an
+    interrupted turn under. See `evoca.postgres.PostgresStore.claim`.
     """
 
     async def get(self, agent_id: str) -> Payload | None:
