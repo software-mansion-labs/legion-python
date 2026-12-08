@@ -3,7 +3,8 @@
 Uses a database of its own, `evoca_python_test`, created on first use. The
 connection comes from POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and
 POSTGRES_PASSWORD, defaulting to postgres:postgres@localhost:5432. Without a
-reachable server every test here is skipped, and says so.
+reachable server every test here is skipped, and says so; with
+EVOCA_REQUIRE_POSTGRES=1, as in CI, they fail instead.
 """
 
 from __future__ import annotations
@@ -62,6 +63,8 @@ def database() -> str:
     try:
         asyncio.run(create())
     except (TimeoutError, OSError, asyncpg.PostgresError) as error:
+        if os.environ.get("EVOCA_REQUIRE_POSTGRES") == "1":
+            raise
         pytest.skip(f"no development Postgres reachable on {CONNECTION['host']}: {error!r}")
     return DATABASE
 
