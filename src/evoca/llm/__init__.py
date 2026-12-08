@@ -70,10 +70,24 @@ async def generate_object(
     model: str, messages: Sequence[Message], schema: Mapping[str, Any]
 ) -> Completion:
     """One structured request to the model a `provider:model` string names."""
-    provider_name, separator, model_name = model.partition(":")
-    if not separator or not model_name:
+    provider, model_name = resolve(model)
+    return await provider.generate_object(model_name, messages, schema)
+
+
+def resolve(model: str) -> tuple[Provider, str]:
+    """The provider a `provider:model` string names, and the model name it is given.
+
+    Builds a built-in provider on first use, so a malformed string, an
+    unknown provider, a missing SDK or missing credentials raise here, before
+    any request. Evoca calls it before every turn, so these fail the call
+    instead of being retried as failed requests.
+    """
+    provider_name, separator, model_name = (
+        model.partition(":") if isinstance(model, str) else ("", "", "")
+    )
+    if not separator or not provider_name or not model_name:
         raise ValueError(f'expected a "provider:model" string, got: {model!r}')
-    return await _provider(provider_name).generate_object(model_name, messages, schema)
+    return _provider(provider_name), model_name
 
 
 def _provider(name: str) -> Provider:

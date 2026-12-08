@@ -7,7 +7,7 @@ import json
 import pytest
 
 import evoca
-from evoca import Agent, MaxIterationsReached, MaxRetriesReached, executor
+from evoca import Agent, InMemoryStore, MaxIterationsReached, MaxRetriesReached, executor, llm
 from evoca.guard import ALLOW, Deny
 from evoca.llm import Completion
 from evoca.messages import Message
@@ -160,6 +160,43 @@ class TestActions:
         model.answers(run_code("return 1 +"), reply("fixed"))
         assert await evoca.execute(MathAgent, "add") == "fixed"
         assert "SyntaxError" in model.requests[1]["messages"][-1].content
+
+
+class TestConfigurationErrors:
+    async def test_an_unknown_provider_fails_the_call_and_leaves_no_trace(self):
+        store = InMemoryStore()
+        agent = await evoca.start(MathAgent, model="opneai:gpt-4o", store=store)
+        with pytest.raises(LookupError, match="no model provider named 'opneai'"):
+            await agent.call("hi")
+        assert agent.running and [message.type for message in agent.messages] == ["system"]
+        saved = await store.get(agent.agent_id)
+        assert saved is None or saved.conversation_state is None
+
+    async def test_a_model_string_without_a_provider_fails_at_once(self):
+        with pytest.raises(ValueError, match="provider:model"):
+            await evoca.execute(MathAgent, "hi", model="gpt-4o")
+
+    async def test_a_provider_without_credentials_fails_at_once(self, monkeypatch):
+        pytest.importorskip("openai")
+        for name in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_BASE_URL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.delitem(llm._providers, "openai", raising=False)
+        with pytest.raises(Exception, match="api_key") as raised:
+            await evoca.execute(MathAgent, "hi", model="openai:gpt-4o")
+        assert not isinstance(raised.value, MaxRetriesReached)
+
+    async def test_a_resumed_turn_checks_the_model_before_its_first_request(self):
+        agent = await evoca.start(MathAgent, model="opneai:gpt-4o")
+        messages = [Message("system", "system"), Message("user", "hi")]
+        with pytest.raises(LookupError):
+            await executor.run(agent, messages, None, None, None)
+
+    async def test_running_out_of_retries_names_the_last_failed_request(self, model):
+        model.answers(RuntimeError("Error code: 401 - invalid api key"))
+        with pytest.raises(MaxRetriesReached) as raised:
+            await evoca.execute(MathAgent, "hi", max_retries=0)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert "401" in str(raised.value.__cause__)
 
 
 class TestUsage:

@@ -19,7 +19,7 @@ class OpenAIProvider:
     Keyword arguments go to `openai.AsyncOpenAI` unchanged: `api_key` and
     `base_url` (read from `OPENAI_API_KEY` and `OPENAI_BASE_URL` when left
     out), `timeout`, `max_retries` and the rest. Needs the `openai` extra:
-    `pip install "evoca[openai]"`.
+    `pip install "evoca[openai]"`. Raises when it is made without credentials.
     """
 
     def __init__(self, **client_options: Any) -> None:
@@ -36,6 +36,9 @@ class OpenAIProvider:
             weakref.WeakKeyDictionary()
         )
         self._new_client = openai.AsyncOpenAI
+        # Built once and dropped, so missing credentials raise here rather than
+        # at the first request, where they would be retried as a failed one.
+        self._new_client(**client_options)
 
     def _client(self) -> Any:
         loop = asyncio.get_running_loop()

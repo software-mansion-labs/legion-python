@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Self
 
 from . import config as configuration
-from . import evaluation, executor, prompt, rate_limiter, telemetry, vault
+from . import evaluation, executor, llm, prompt, rate_limiter, telemetry, vault
 from .config import Config
 from .errors import (
     AgentClassMismatch,
@@ -135,7 +135,8 @@ class Agent:
         anything else is sent as its `repr`. Returns the result of the turn:
         text, or a value matching the agent's `output_schema`, or `None` when
         the model finished without one. Raises a `Cancelled` subclass when the
-        turn ends without an answer.
+        turn ends without an answer, and before sending anything when the
+        agent's model cannot be reached at all: see `evoca.llm.resolve`.
 
         A call waits its turn behind the requests before it. One whose caller
         gives up while it waits never runs; one already running finishes.
@@ -143,7 +144,10 @@ class Agent:
         return await self._submit("message", message, wait=True)
 
     def cast(self, message: Any) -> None:
-        """Sends a message without waiting for the answer."""
+        """Sends a message without waiting for the answer.
+
+        Raises, like `call`, when the agent's model cannot be reached at all.
+        """
         self._submit("message", message, wait=False)
 
     async def eval(
@@ -220,6 +224,8 @@ class Agent:
     def _submit(self, kind: str, payload: Any, options: Any = None, *, wait: bool) -> Any:
         if not self.running:
             raise NotRunning(f"{self!r} has stopped")
+        if kind == "message":
+            llm.resolve(self.effective_config.model)
         reply = asyncio.get_running_loop().create_future() if wait else None
         self._queue.put_nowait(_Request(kind, payload, options, reply, contextvars.copy_context()))
         return reply

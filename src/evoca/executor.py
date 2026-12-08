@@ -139,6 +139,7 @@ async def run(
         if executor_state.phase == "completing":
             return Turn(None, None, conversation, bindings, usage)
         iteration, retries = executor_state.iteration, executor_state.retries
+    llm.resolve(config.model)
 
     def finished(value: Any = None, cancelled: Cancelled | None = None) -> Turn:
         return Turn(value, cancelled, conversation, bindings, usage)
@@ -184,8 +185,14 @@ async def run(
                 else:
                     failure = f"Unexpected action: {action!r}"
 
+        if isinstance(failure, Exception):
+            request_error, failure = failure, f"LLM request failed: {failure!r}"
+        else:
+            request_error = None
         if retries >= config.max_retries:
-            return finished(cancelled=MaxRetriesReached())
+            cancelled = MaxRetriesReached()
+            cancelled.__cause__ = request_error
+            return finished(cancelled=cancelled)
         text = truncate(evaluation.format_error(failure), config.max_message_length)
         conversation.append(
             Message(
@@ -201,8 +208,9 @@ async def run(
 
 async def _next_action(
     agent: Agent, conversation: list[Message], usage: list[dict[str, Any]], iteration: int
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Asks the model for its next action: the action, or why there is none.
+) -> tuple[dict[str, Any] | None, str | Exception | None]:
+    """Asks the model for its next action: the action, or why there is none,
+    which is the exception when the request itself failed.
 
     A usable response is appended to `conversation` as the assistant's
     message; every response that arrived adds its usage to `usage`.
@@ -225,7 +233,7 @@ async def _next_action(
                 )
         except Exception as error:
             stop["error"] = error
-            return None, f"LLM request failed: {error!r}"
+            return None, error
 
         entry = {**_text_keys(completion.usage), "at": now()}
         usage.append(entry)
