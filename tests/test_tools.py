@@ -418,6 +418,37 @@ class TestAgentTool:
         assert "max_sub_agents is 2" in str(raised.value)
         assert model.requests == []
 
+    async def test_gathered_one_off_calls_and_parallels_share_the_cap(self, model):
+        at_once = {"now": 0, "most": 0}
+
+        async def answer(messages):
+            at_once["now"] += 1
+            at_once["most"] = max(at_once["most"], at_once["now"])
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                at_once["now"] -= 1
+            return reply("done")
+
+        model.answers_with(answer)
+        owner = await evoca.start(OwnerAgent, max_sub_agents=2)
+        calls = "[AgentTool.call(ChildAgent, 'task') for _ in range(6)]"
+        with pytest.raises(EvalError, match="already runs 2 sub-agents"):
+            await owner.eval(f"import asyncio\nawait asyncio.gather(*{calls})")
+        parallels = "[AgentTool.parallel([(ChildAgent, 'a'), (ChildAgent, 'b')]) for _ in range(3)]"
+        with pytest.raises(EvalError, match="already runs 2 sub-agents"):
+            await owner.eval(f"import asyncio\nawait asyncio.gather(*{parallels})")
+        assert at_once["most"] <= 2
+
+    async def test_long_lived_sub_agents_count_against_one_off_calls(self, model):
+        model.answers_with(lambda messages: reply("done"))
+        owner = await evoca.start(SingleChildAgent)
+        await owner.eval("kept = await AgentTool.start(ChildAgent)")
+        with pytest.raises(EvalError, match="already runs 1 sub-agents"):
+            await owner.eval("await AgentTool.call(ChildAgent, 'task')")
+        await owner.eval("await AgentTool.stop(kept)")
+        assert "'done'" in await owner.eval("await AgentTool.call(ChildAgent, 'task')")
+
     async def test_only_the_owner_reaches_a_sub_agent_which_stops_with_it_mid_turn(self, model):
         async def never(messages):
             await asyncio.sleep(30)

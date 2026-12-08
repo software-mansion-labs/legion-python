@@ -69,8 +69,8 @@ class Config:
     """Seconds without a request after which the agent stops."""
 
     max_sub_agents: int = 10
-    """Sub-agents `AgentTool.start` may keep running at once, and the tasks one
-    `AgentTool.parallel` takes."""
+    """Sub-agents `AgentTool` may run at once for one agent: one-off calls,
+    `parallel` tasks and long-lived ones from `start` together."""
 
     sub_agent_idle_timeout: float | None = 1800.0
     """The `idle_timeout` given to sub-agents started by `AgentTool.start`."""

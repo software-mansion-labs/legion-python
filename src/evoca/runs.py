@@ -50,7 +50,10 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
 
 
 async def parallel(
-    tasks: Sequence[tuple[type[Agent], Any]], *, timeout: float | None = None
+    tasks: Sequence[tuple[type[Agent], Any]],
+    *,
+    timeout: float | None = None,
+    _owner: Agent | None = None,
 ) -> list[Any]:
     """Runs several agents at once and returns their results in task order.
 
@@ -62,7 +65,10 @@ async def parallel(
     The first run that is cancelled or fails raises, and the others are
     stopped. So does `timeout`, in seconds, with `TimeoutError`.
     """
-    runs = [asyncio.ensure_future(execute(agent_class, task)) for agent_class, task in tasks]
+    runs = [
+        asyncio.ensure_future(execute(agent_class, task, _owner=_owner))
+        for agent_class, task in tasks
+    ]
     try:
         async with asyncio.timeout(timeout):
             return list(await asyncio.gather(*runs))

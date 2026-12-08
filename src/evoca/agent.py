@@ -626,10 +626,19 @@ async def start(
     owner = _agents.get(agent_id)
     if owner is not None:
         raise AlreadyStarted(owner)
+    if _owner is not None:
+        limit = _owner.effective_config.max_sub_agents
+        running = sum(1 for sub_agent in _owner.sub_agents.values() if sub_agent.running)
+        if running >= limit:
+            raise ValueError(
+                f"this agent already runs {running} sub-agents, as many as it may at once "
+                "(max_sub_agents); wait for one to finish, or stop one with stop()"
+            )
     agent = agent_class(_Start(agent_id, enclosing, store, resolved_limit, resolved_config))
     _agents[agent_id] = agent
     if _owner is not None:
-        # Before the first await, so a start counts against the owner's cap at once.
+        # Checked and taken with no await between, so concurrent starts
+        # cannot all see the same free slot.
         agent._owner = _owner
         _owner.sub_agents[agent_id] = agent
 
