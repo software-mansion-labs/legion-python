@@ -116,6 +116,7 @@ class Agent:
         self._announced = False
         self._stopped = asyncio.Event()
         self._failure: BaseException | None = None
+        self._vault: Mapping[str, Any] = {}
 
     @property
     def running(self) -> bool:
@@ -212,14 +213,12 @@ class Agent:
         if not self.running:
             raise NotRunning(f"{self!r} has stopped")
         reply = asyncio.get_running_loop().create_future() if wait else None
-        self._queue.put_nowait(_Request(kind, payload, options, reply))
+        self._queue.put_nowait(_Request(kind, payload, options, reply, contextvars.copy_context()))
         return reply
 
-    async def _serve(
-        self, vault_values: Mapping[str, Any], mode: StartMode, executor_state: ExecutorState | None
-    ) -> None:
+    async def _serve(self, mode: StartMode, executor_state: ExecutorState | None) -> None:
         _current.set(self)
-        vault.merge(vault_values)
+        vault.merge(self._vault)
         try:
             if mode == "recover":
                 await self._finish_turn(executor_state)
@@ -240,10 +239,12 @@ class Agent:
                     continue
                 self._in_flight = request
                 try:
-                    if request.kind == "eval":
-                        result = await self._handle_eval(request.payload, request.options)
-                    else:
-                        result = await self._handle_message(request.payload)
+                    # Each request runs in the context of the code that sent it,
+                    # so its tools act for that caller, not for whoever started
+                    # the agent.
+                    result = await asyncio.get_running_loop().create_task(
+                        self._handle(request), context=request.context
+                    )
                 except (Cancelled, EvalError) as error:
                     request.fail(error)
                 else:
@@ -293,6 +294,13 @@ class Agent:
         if state.unfinished_turn:
             with contextlib.suppress(Cancelled):
                 await self._run_turn(executor_state)
+
+    async def _handle(self, request: _Request) -> Any:
+        _current.set(self)
+        vault.merge(self._vault)
+        if request.kind == "eval":
+            return await self._handle_eval(request.payload, request.options)
+        return await self._handle_message(request.payload)
 
     async def _handle_message(self, message: Any) -> Any:
         await self._enforce(self.rate_limit.rules)
@@ -506,6 +514,7 @@ class _Request:
     payload: Any
     options: Any
     reply: asyncio.Future[Any] | None
+    context: contextvars.Context
 
     def succeed(self, result: Any) -> None:
         if self.reply is not None and not self.reply.done():
@@ -579,8 +588,9 @@ async def start(
 
     The agent runs as a task of the current event loop until `stop`, its
     `idle_timeout`, or the end of the loop; `async with` stops it on the way
-    out. It sees the context variables and the vault of the code that started
-    it, as they were at the start.
+    out. Each request it handles sees the context variables and the vault of
+    the code that sent it, so a tool acts for whoever called, not for whoever
+    started the agent.
 
     - `store`, `agent_id` - persist the conversation; see `evoca.store`. A
       store set with `evoca.configure` applies to every agent, and an agent
@@ -593,8 +603,8 @@ async def start(
     - `rate_limit` - a `RateLimit` checked when the agent starts and before
       every turn; see `evoca.rate_limiter`. A denied start raises
       `RateLimited` and leaves nothing running and nothing saved.
-    - `vault` - values put in the agent's vault for its tools to read: the way
-      to hand an agent something request-specific when it is started away
+    - `vault` - values put in the agent's vault for every request, over the
+      caller's: the way to hand an agent something when it is started away
       from the code that holds it.
     - any `evoca.Config` field, such as `model` or `max_iterations`
     """
@@ -665,8 +675,9 @@ async def start(
         agent._close()
         raise
 
+    agent._vault = dict(vault or {})
     agent._task = asyncio.get_running_loop().create_task(
-        agent._serve(dict(vault or {}), _mode, executor_state),
+        agent._serve(_mode, executor_state),
         name=f"evoca-agent-{agent_id}",
     )
     # A task cancelled before its first step never runs its own cleanup.

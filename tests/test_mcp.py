@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import socket
@@ -17,7 +18,17 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 import evoca
-from evoca import Agent, AgentTool, EvalError, HumanTool, Policy, RateLimit, RateLimitExceeded, Rule
+from evoca import (
+    Agent,
+    AgentTool,
+    EvalError,
+    HumanTool,
+    Policy,
+    RateLimit,
+    RateLimitExceeded,
+    Rule,
+    Tool,
+)
 from evoca.mcp import MCPServer, SessionContext
 from evoca.sandbox import PythonSandbox
 from tests.support import (
@@ -29,6 +40,21 @@ from tests.support import (
     VaultAgent,
     wait_until,
 )
+
+request_token: contextvars.ContextVar[str] = contextvars.ContextVar("token", default="none")
+
+
+class TokenTool(Tool):
+    """Reports the token of the request it runs for."""
+
+    def token(self):
+        return request_token.get()
+
+
+class TokenAgent(Agent):
+    """Agent whose tool reads the request's token."""
+
+    tools = [TokenTool]
 
 
 class ConfiguredAgent(Agent):
@@ -289,6 +315,13 @@ class TestAnonymousSessions:
         await asyncio.wait_for(agent.wait(), 1)
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", session())
+
+    async def test_tools_see_the_context_of_each_call_not_of_the_first(self):
+        server = MCPServer(TokenAgent, name="tokens", version="1")
+        request_token.set("admin")
+        assert "'admin'" in await server.repl("TokenTool.token()", session())
+        request_token.set("read-only")
+        assert "'read-only'" in await server.repl("TokenTool.token()", session())
 
     async def test_anonymous_agents_default_to_a_thirty_minute_idle_timeout(self):
         server = math_server()

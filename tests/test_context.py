@@ -1,7 +1,7 @@
 """Request context: it reaches tools wherever an agent runs, and never the generated code.
 
-The application's own context variables and Evoca's vault both follow the
-code that starts an agent, through sub-agents, parallel runs and evaluations.
+The application's own context variables and Evoca's vault both follow each
+call to an agent, through sub-agents, parallel runs and evaluations.
 """
 
 from __future__ import annotations
@@ -94,11 +94,15 @@ class TestContextVariables:
         ]
         assert len(results) == 2 and all("'test-connection'" in result for result in results)
 
-    async def test_the_context_is_the_one_at_start_not_at_the_call(self, model):
+    async def test_each_call_sees_its_callers_context_not_the_starters(self, model):
         connection.set("at-start")
         agent = await evoca.start(ConnectionAgent)
-        connection.set("at-call")
-        assert "'at-start'" in await agent.eval(ASK)
+        connection.set("at-eval")
+        assert "'at-eval'" in await agent.eval(ASK)
+        connection.set("at-message")
+        model.answers(continue_with(ASK), reply("done"))
+        assert await agent.call("go") == "done"
+        assert "'at-message'" in told(model)
 
     async def test_concurrent_requests_do_not_see_each_others_context(self, model):
         async def request(name):
@@ -129,6 +133,22 @@ class TestVault:
             run_code("ConnectionTool.user()"),
         )
         assert await evoca.execute(OwnerAgent, "delegate") == "alice"
+
+    async def test_a_long_lived_sub_agent_acts_for_whoever_calls_it(self, model):
+        model.answers_with(lambda messages: run_code("ConnectionTool.user()"))
+        owner = await evoca.start(OwnerAgent)
+        await owner.eval(
+            "worker = await AgentTool.start(ConnectionAgent)\n1", vault={"current_user": "alice"}
+        )
+        text = await owner.eval(
+            "await AgentTool.call(worker, 'who?')", vault={"current_user": "bob"}
+        )
+        assert "'bob'" in text and "alice" not in text
+
+    async def test_values_given_at_start_hold_for_every_caller(self):
+        agent = await evoca.start(ConnectionAgent, vault={"current_user": "bob"})
+        vault.put("current_user", "mallory")
+        assert "'bob'" in await agent.eval("ConnectionTool.user()")
 
     async def test_scope_holds_for_the_block_only(self):
         with vault.scope({"current_user": "temporary"}):
