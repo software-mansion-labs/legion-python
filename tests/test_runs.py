@@ -157,6 +157,16 @@ class TestResume:
             with pytest.raises(NotResumable):
                 await evoca.resume(agent_id, store=store)
 
+    async def test_a_stored_class_name_imports_nothing(self, monkeypatch):
+        import sys
+
+        store = InMemoryStore()
+        await store.save(Payload(agent_id="forged", agent_class="xml.dom.minidom.Anything"))
+        monkeypatch.delitem(sys.modules, "xml.dom.minidom", raising=False)
+        with pytest.raises(NotResumable):
+            await evoca.resume("forged", store=store)
+        assert "xml.dom.minidom" not in sys.modules
+
     async def test_resume_and_recover_need_a_store(self):
         with pytest.raises(ValueError, match=r"resume\(\) requires a store"):
             await evoca.resume("missing-store")

@@ -26,6 +26,13 @@ back from `agent.agent_id`.
 tests and development. `evoca.postgres.PostgresStore` keeps them in
 Postgres. For anything else, implement the three methods of `Store`.
 
+A store is trusted: whoever can write its rows picks which of the agent
+classes defined in the process `resume` and recovery run, and the
+conversation they continue. Keep it where only the application writes. A
+row names a class, it never makes Evoca import one, and a conversation that
+inflates past `MAX_STATE_BYTES` or holds a message Evoca never writes is
+refused when it is read.
+
 Usage is saved next to the conversation: one dict per model request, in
 order, holding what the provider reported plus `"at"` (milliseconds since the
 epoch), `"message_index"` (the position in the stored messages of the
@@ -37,6 +44,7 @@ turns recording off.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import zlib
@@ -49,6 +57,13 @@ from .messages import Image, Message, Text
 
 Status = Literal["idle", "running"]
 PersistenceFrequency = Literal["turn", "step"]
+
+MAX_STATE_BYTES = 64 * 1024 * 1024
+"""How large a conversation may be encoded, before compression. Far more than
+any model reads at once; past it a conversation is not saved or loaded."""
+
+_STORED_TYPES = ("user", "assistant", "eval_result", "error")
+_PHASES = ("awaiting_llm", "completing")
 
 
 @dataclass(frozen=True)
@@ -91,11 +106,21 @@ class ConversationState:
 
     def dumps(self) -> bytes:
         """A compact, self-contained encoding for stores that keep bytes."""
-        return zlib.compress(_codec.dumps(_state_to_plain(self)), 6)
+        plain = _codec.dumps(_state_to_plain(self))
+        if len(plain) > MAX_STATE_BYTES:
+            raise ValueError(f"the conversation is over {MAX_STATE_BYTES} bytes and is not saved")
+        return zlib.compress(plain, 6)
 
     @classmethod
     def loads(cls, data: bytes) -> ConversationState:
-        return _state_from_plain(_codec.loads(zlib.decompress(data)))
+        """Reads what `dumps` wrote. Raises `ValueError` for anything it would not write."""
+        inflater = zlib.decompressobj()
+        plain = inflater.decompress(data, MAX_STATE_BYTES)
+        if inflater.unconsumed_tail or not inflater.eof:
+            raise ValueError(
+                f"the stored conversation is over {MAX_STATE_BYTES} bytes or cut short"
+            )
+        return _state_from_plain(_codec.loads(plain))
 
 
 @dataclass(frozen=True)
@@ -196,14 +221,28 @@ def _state_to_plain(state: ConversationState) -> dict[str, Any]:
     }
 
 
-def _state_from_plain(plain: Mapping[str, Any]) -> ConversationState:
-    executor_state = plain.get("executor_state")
+def _state_from_plain(plain: Any) -> ConversationState:
+    if not isinstance(plain, Mapping) or not isinstance(plain.get("messages", []), list):
+        raise ValueError(f"not a stored conversation: {type(plain).__name__}")
     return ConversationState(
         messages=tuple(_message_from_plain(message) for message in plain.get("messages", [])),
         bindings=plain.get("bindings"),
         base_bindings=plain.get("base_bindings"),
-        executor_state=ExecutorState(**executor_state) if executor_state else None,
+        executor_state=_executor_state_from_plain(plain.get("executor_state")),
     )
+
+
+def _executor_state_from_plain(plain: Any) -> ExecutorState | None:
+    if plain is None:
+        return None
+    if (
+        isinstance(plain, Mapping)
+        and set(plain) == {"phase", "iteration", "retries"}
+        and plain["phase"] in _PHASES
+        and all(_count(plain[name]) for name in ("iteration", "retries"))
+    ):
+        return ExecutorState(plain["phase"], plain["iteration"], plain["retries"])
+    raise ValueError(f"not a stored checkpoint: {plain!r}"[:200])
 
 
 def _message_to_plain(message: Message) -> dict[str, Any]:
@@ -218,8 +257,35 @@ def _message_to_plain(message: Message) -> dict[str, Any]:
     return {"type": message.type, "content": content, "at": message.at}
 
 
-def _message_from_plain(plain: Mapping[str, Any]) -> Message:
-    content = plain["content"]
-    if not isinstance(content, str):
-        content = tuple(Text(part["text"]) if "text" in part else Image(**part) for part in content)
+def _message_from_plain(plain: Any) -> Message:
+    if (
+        not isinstance(plain, Mapping)
+        or plain.get("type") not in _STORED_TYPES
+        or not _count(plain.get("at"))
+    ):
+        raise ValueError(f"not a stored message: {plain!r}"[:200])
+    content = plain.get("content")
+    if isinstance(content, list):
+        content = tuple(_part_from_plain(part) for part in content)
+    elif not isinstance(content, str):
+        raise ValueError(f"not a stored message: {plain!r}"[:200])
     return Message(type=plain["type"], content=content, at=plain["at"])
+
+
+def _part_from_plain(plain: Any) -> Text | Image:
+    if isinstance(plain, Mapping) and set(plain) == {"text"} and isinstance(plain["text"], str):
+        return Text(plain["text"])
+    if isinstance(plain, Mapping) and set(plain) == {"data", "media_type", "url"}:
+        data, media_type, url = plain["data"], plain["media_type"], plain["url"]
+        if (
+            isinstance(data, (bytes, type(None)))
+            and isinstance(media_type, (str, type(None)))
+            and isinstance(url, (str, type(None)))
+        ):
+            with contextlib.suppress(ValueError):
+                return Image(data=data, media_type=media_type, url=url)
+    raise ValueError(f"not a part of a stored message: {plain!r}"[:200])
+
+
+def _count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0

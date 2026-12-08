@@ -112,7 +112,8 @@ async def resume(agent_id: str, **options: Any) -> Agent:
 
     `options` are those of `start`. Rate-limit rules and the vault are not
     stored, so pass `rate_limit` and `vault` again. Raises `NotResumable`
-    when the store holds no conversation with an agent class under the id.
+    when the store holds no conversation with an agent class under the id,
+    or names a class no module imported so far defines.
     """
     store = _store(options, "resume")
     payload = await store.get(valid_agent_id(agent_id))

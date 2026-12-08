@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import contextvars
 import datetime
-import importlib
 import json
 import logging
 import secrets
@@ -550,22 +549,13 @@ def class_name(agent_class: type) -> str:
 
 
 def class_named(name: str) -> type[Agent] | None:
-    """The agent class a stored name refers to, importing its module if need be."""
-    found = _classes.get(name)
-    if found is not None:
-        return found
-    module_name, _, qualified_name = name.rpartition(".")
-    while module_name:
-        try:
-            target: Any = importlib.import_module(module_name)
-        except ImportError:
-            module_name, _, head = module_name.rpartition(".")
-            qualified_name = f"{head}.{qualified_name}"
-            continue
-        for part in qualified_name.split("."):
-            target = getattr(target, part, None)
-        return target if isinstance(target, type) and issubclass(target, Agent) else None
-    return None
+    """The agent class a stored name refers to, among those defined in this process.
+
+    A stored row names a class; it never makes Evoca import a module, so the
+    module that defines the class must be imported before a conversation of
+    it is resumed or recovered.
+    """
+    return _classes.get(name)
 
 
 async def start(
