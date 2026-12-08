@@ -176,8 +176,10 @@ async def recover_interrupted(
     Reads the `scan_limit` most recent conversations of every store, recovers
     the ones `recover` accepts with at most `concurrency` under way at once,
     and returns the ids it finished. A turn another process recovered first is
-    skipped, and a run that fails is logged and skipped. Call it once, after
-    the stores are ready, and keep the task so it is not collected:
+    skipped, and a run that fails is logged and skipped. With a
+    `PostgresStore`, each recovery under way holds a connection of its pool,
+    so keep the pool larger than `concurrency`. Call it once, after the
+    stores are ready, and keep the task so it is not collected:
 
         recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
     """

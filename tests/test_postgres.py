@@ -364,6 +364,8 @@ class TestRecoveryAcrossProcesses:
                 with pytest.raises(NotRecoverable, match="another process"):
                     await evoca.recover(agent_id, store=store)
                 assert await evoca.recover_interrupted([store], scan_limit=1) == []
+            with pytest.raises(NotRecoverable, match="no interrupted turn"):
+                await evoca.recover("bad\x00id", store=store)
         finally:
             await other_process.close()
         assert model.requests == []

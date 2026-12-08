@@ -183,6 +183,9 @@ class PostgresStore:
         a Postgres advisory lock and holds one connection of the pool until
         the block ends, or the process dies.
         """
+        if not _storable_id(agent_id):
+            yield True
+            return
         async with self.pool.acquire() as connection:
             key = f"{self.table}:{agent_id}"
             claimed = await connection.fetchval(
