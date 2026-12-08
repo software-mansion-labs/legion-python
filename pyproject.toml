@@ -26,6 +26,7 @@ postgres = ["asyncpg>=0.32.0"]
 
 [project.urls]
 Homepage = "https://swmansion.com/"
+Repository = "https://github.com/software-mansion-labs/evoca-python"
 Legion = "https://github.com/software-mansion/legion"
 
 [build-system]
