@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import config as configuration
@@ -128,9 +128,11 @@ async def resume(agent_id: str, **options: Any) -> Agent:
     """
     store = _store(options, "resume")
     payload = await store.get(valid_agent_id(agent_id))
-    agent_class = class_named(payload.agent_class) if payload and payload.agent_class else None
-    if agent_class is None:
+    if payload is None or payload.agent_class is None:
         raise NotResumable(f"no resumable conversation is stored under {agent_id!r}")
+    agent_class = class_named(payload.agent_class)
+    if agent_class is None:
+        raise NotResumable(_undefined(agent_id, payload.agent_class))
     try:
         return await start(
             agent_class, **{**options, "agent_id": agent_id, "store": store}, _mode="resume"
@@ -145,8 +147,10 @@ async def recover(agent_id: str, **options: Any) -> None:
     Only a root agent's row left `running` mid-turn is recovered: sub-agents
     are not restarted, since their parent replays the code that started them,
     and a row an interrupted `Agent.eval` left running had no turn of the
-    agent's own model under way. The turn is not rate limited: it finishes
-    work that was already allowed.
+    agent's own model under way. `options` are those of `start`; the turn is
+    not rate limited unless they give `rate_limit`, since it finishes work
+    that was already allowed, and the vault is not stored, so pass `vault`
+    again.
 
     The turn runs under the claim on the id that every turn takes, with a
     store that claims ids across processes as `PostgresStore` does, so a
@@ -155,15 +159,19 @@ async def recover(agent_id: str, **options: Any) -> None:
     it final: it stays `running` for a later recovery, and its claim is
     released once the agent has stopped.
 
-    Raises `NotRecoverable` for anything else and when another process is
-    running the turn, `AlreadyStarted` when a running agent owns the id,
-    and whatever made the temporary agent fail.
+    Raises `NotRecoverable` for anything else, when the stored class is one
+    no module imported so far defines and when another process is running
+    the turn, `AlreadyStarted` when a running agent owns the id, and
+    whatever made the temporary agent fail.
     """
     store = _store(options, "recover")
     agent_id = valid_agent_id(agent_id)
-    agent_class = _recoverable(await store.get(agent_id))
-    if agent_class is None:
+    class_name = _interrupted_class(await store.get(agent_id))
+    if class_name is None:
         raise NotRecoverable(f"no interrupted turn of a root agent is stored under {agent_id!r}")
+    agent_class = class_named(class_name)
+    if agent_class is None:
+        raise NotRecoverable(_undefined(agent_id, class_name))
     options = {"rate_limit": RateLimit(rules=[]), **options, "agent_id": agent_id, "store": store}
     try:
         agent = await start(agent_class, **options, _mode="recover")
@@ -178,7 +186,11 @@ async def recover(agent_id: str, **options: Any) -> None:
 
 
 async def recover_interrupted(
-    stores: Sequence[Store], *, scan_limit: int, concurrency: int = 3
+    stores: Sequence[Store],
+    *,
+    scan_limit: int,
+    concurrency: int = 3,
+    start_options: Callable[[Payload], Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Recovers the interrupted turns found in `stores`, as when an application starts.
 
@@ -186,28 +198,47 @@ async def recover_interrupted(
     the ones `recover` accepts with at most `concurrency` under way at once,
     and returns the ids it finished. A turn a live process is running, its
     own or a recovery of it, is skipped and logged at info level, so every
-    process of a rolling deploy may run this on boot. A run that fails is
-    logged and skipped. Call it after the stores are ready, and keep the
-    task so it is not collected:
+    process of a rolling deploy may run this on boot. A turn whose stored
+    class no module imported so far defines is skipped with a warning that
+    names the class, and a run that fails is logged and skipped. Call it
+    after the stores are ready, and keep the task so it is not collected:
 
         recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
+
+    The vault and rate-limit rules are not stored, so a recovered turn runs
+    with neither unless `start_options` gives them: it is called with each
+    stored conversation about to be recovered and returns the options of
+    `start` to recover it with, such as `vault`, `rate_limit` or config:
+
+        def start_options(payload):
+            return {"vault": {"user": users[payload.agent_id]}}
 
     A turn whose process dies after this ran stays `running` until the next
     call, or until the next start of its id, which closes it unanswered, so
     run it again later too, on a timer for example.
     """
-    found = [
-        (store, payload.agent_id)
-        for store in stores
-        for payload in await store.list(scan_limit)
-        if _recoverable(payload) is not None
-    ]
+    found: list[tuple[Store, Payload]] = []
+    for store in stores:
+        for payload in await store.list(scan_limit):
+            class_name = _interrupted_class(payload)
+            if class_name is None:
+                continue
+            if class_named(class_name) is None:
+                _logger.warning(
+                    "skipped recovering %r: %s",
+                    payload.agent_id,
+                    _undefined(payload.agent_id, class_name),
+                )
+                continue
+            found.append((store, payload))
     slots = asyncio.Semaphore(concurrency)
 
-    async def recover_one(store: Store, agent_id: str) -> str | None:
+    async def recover_one(store: Store, payload: Payload) -> str | None:
+        agent_id = payload.agent_id
         async with slots:
             try:
-                await recover(agent_id, store=store)
+                options = {} if start_options is None else start_options(payload)
+                await recover(agent_id, **{**options, "store": store})
             except NotRecoverable as error:
                 _logger.info("skipped recovering %r: %s", agent_id, error)
                 return None
@@ -216,21 +247,29 @@ async def recover_interrupted(
                 return None
             return agent_id
 
-    finished = await asyncio.gather(*(recover_one(store, agent_id) for store, agent_id in found))
+    finished = await asyncio.gather(*(recover_one(store, payload) for store, payload in found))
     return [agent_id for agent_id in finished if agent_id is not None]
 
 
-def _recoverable(payload: Payload | None) -> type[Agent] | None:
+def _interrupted_class(payload: Payload | None) -> str | None:
+    """The stored class name of a root agent's turn left unfinished, or `None`
+    when the stored conversation is anything else."""
     if (
         payload is None
-        or payload.agent_class is None
         or payload.status != "running"
         or payload.parent_agent_id is not None
         or payload.conversation_state is None
         or not payload.conversation_state.unfinished_turn
     ):
         return None
-    return class_named(payload.agent_class)
+    return payload.agent_class
+
+
+def _undefined(agent_id: str, class_name: str) -> str:
+    return (
+        f"the conversation stored under {agent_id!r} names the class {class_name}, "
+        "which no module imported so far defines"
+    )
 
 
 def _store(options: dict[str, Any], operation: str) -> Store:

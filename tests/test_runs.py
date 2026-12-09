@@ -22,7 +22,7 @@ from evoca import (
 from evoca.messages import Message
 from evoca.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply, run_code
-from tests.support import ClaimingStore, MathAgent, RecordingStore, wait_until
+from tests.support import ClaimingStore, MathAgent, RecordingStore, VaultAgent, wait_until
 
 
 class TextAgent(Agent):
@@ -172,7 +172,10 @@ class TestResume:
         store = InMemoryStore()
         await store.save(Payload(agent_id="forged", agent_class="xml.dom.minidom.Anything"))
         monkeypatch.delitem(sys.modules, "xml.dom.minidom", raising=False)
-        with pytest.raises(NotResumable):
+        with pytest.raises(
+            NotResumable,
+            match="names the class xml.dom.minidom.Anything, which no module imported so far",
+        ):
             await evoca.resume("forged", store=store)
         assert "xml.dom.minidom" not in sys.modules
 
@@ -311,6 +314,14 @@ class TestRecover:
             await store.save(interrupted(suffix, MathAgent, **changes))
             with pytest.raises(NotRecoverable):
                 await evoca.recover(suffix, store=store)
+
+    async def test_names_a_stored_class_no_module_defines(self):
+        store = InMemoryStore()
+        await store.save(interrupted("gone", agent_class="nowhere.MissingAgent"))
+        with pytest.raises(
+            NotRecoverable, match="names the class nowhere.MissingAgent, which no module"
+        ):
+            await evoca.recover("gone", store=store)
 
     async def test_finishes_with_the_variables_its_checkpoint_saved(self, model):
         store = RecordingStore("step")
@@ -507,4 +518,72 @@ class TestRecoverInterrupted:
         await store.save(interrupted("gone", agent_class="nowhere.MissingAgent"))
         await store.save(interrupted("fine"))
         model.answers(reply("recovered"))
-        assert await evoca.recover_interrupted([store], scan_limit=5) == ["fine"]
+        with caplog.at_level(logging.WARNING, logger="evoca"):
+            assert await evoca.recover_interrupted([store], scan_limit=5) == ["fine"]
+        assert (
+            "skipped recovering 'gone': the conversation stored under 'gone' names the class "
+            "nowhere.MissingAgent, which no module imported so far defines"
+        ) in caplog.text
+
+    async def test_recovers_each_turn_with_the_start_options_given_for_its_row(self, model):
+        store = InMemoryStore()
+        for user in ("alice", "bob"):
+            await store.save(interrupted(user, VaultAgent))
+        seen = []
+
+        def answer(messages):
+            if messages[-1].type == "user":
+                return continue_with("VaultTool.current_user()")
+            seen.append(messages[-1].content)
+            return reply("done")
+
+        model.answers_with(answer)
+        given = []
+
+        def start_options(payload):
+            given.append((payload.agent_id, payload.status))
+            return {"vault": {"current_user": payload.agent_id}, "store": InMemoryStore()}
+
+        finished = await evoca.recover_interrupted(
+            [store], scan_limit=5, start_options=start_options
+        )
+        assert sorted(finished) == ["alice", "bob"]
+        assert sorted(given) == [("alice", "running"), ("bob", "running")]
+        assert sorted("'alice'" in result for result in seen) == [False, True]
+        assert sorted("'bob'" in result for result in seen) == [False, True]
+        for user in ("alice", "bob"):
+            assert (await store.get(user)).status == "idle"
+
+    async def test_without_start_options_a_recovered_turn_has_no_vault(self, model):
+        store = InMemoryStore()
+        await store.save(interrupted("alice", VaultAgent))
+        seen = []
+
+        def answer(messages):
+            if messages[-1].type == "user":
+                return continue_with("VaultTool.current_user()")
+            seen.append(messages[-1].content)
+            return reply("done")
+
+        model.answers_with(answer)
+        assert await evoca.recover_interrupted([store], scan_limit=5) == ["alice"]
+        assert len(seen) == 1 and "None" in seen[0]
+
+    async def test_a_start_options_function_that_fails_skips_its_row_only(self, model, caplog):
+        store = InMemoryStore()
+        await store.save(interrupted("broken"))
+        await store.save(interrupted("fine"))
+        model.answers(reply("recovered"))
+
+        def start_options(payload):
+            if payload.agent_id == "broken":
+                raise KeyError("no user for broken")
+            return {}
+
+        with caplog.at_level(logging.WARNING, logger="evoca"):
+            finished = await evoca.recover_interrupted(
+                [store], scan_limit=5, start_options=start_options
+            )
+        assert finished == ["fine"]
+        assert "could not recover 'broken'" in caplog.text
+        assert (await store.get("broken")).status == "running"
