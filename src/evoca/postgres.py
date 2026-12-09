@@ -161,6 +161,9 @@ class PostgresStore:
     The pool must hold at least two connections: one holds this process's
     claims, the others save. Share one store per pool and table, as each
     store holds a connection of its own for its claims while any are held.
+    A save under way holds up its agent's stop and the event loop's shutdown
+    until it ends, so give the pool a `command_timeout`, which asyncpg applies
+    to every query.
     """
 
     def __init__(
