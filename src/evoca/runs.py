@@ -193,7 +193,7 @@ async def recover_interrupted(
         recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
 
     A turn whose process dies after this ran stays `running` until the next
-    call, or until the next start of its id, which abandons it, so
+    call, or until the next start of its id, which closes it unanswered, so
     run it again later too, on a timer for example.
     """
     found = [

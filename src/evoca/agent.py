@@ -44,6 +44,21 @@ _background: set[asyncio.Task[Any]] = set()
 
 StartMode = Literal["normal", "resume", "recover"]
 
+# What the model reads where a turn ended without an answer, so that neither it
+# nor a resume or recovery takes the request up again.
+_REQUEST_CANCELLED = (
+    "This request was cancelled before it finished. Do not continue it unless you are asked again."
+)
+_CODE_CANCELLED = (
+    "The code above was stopped before it finished, because the request was cancelled. What it "
+    "already did stands; its variables were discarded and do not exist. Do not run it again "
+    "unless you are asked."
+)
+_REQUEST_INTERRUPTED = (
+    "This request was interrupted before it finished. Do not continue it unless you are asked "
+    "again."
+)
+
 
 class Agent:
     """Base class for agents.
@@ -205,8 +220,10 @@ class Agent:
     def cancel(self) -> None:
         """Stops the agent at once, in the middle of a turn if it is in one.
 
-        The turn is abandoned: what it spent is saved, and it is marked idle so
-        neither `resume` nor recovery runs it again. An agent stopped any other
+        The turn is closed: the steps it finished and what it spent are saved,
+        with a note telling the model the request was cancelled, and it is
+        marked idle, so neither `resume` nor recovery runs it again and the
+        next turn's model does not carry it on. An agent stopped any other
         way mid-turn, as by its event loop shutting down, leaves the turn
         running for them to finish, unless its caller owns it: an agent
         `execute` started, or one used as an `async with` block, ends its turn
@@ -366,7 +383,7 @@ class Agent:
 
         sub_agents_before = set(self.sub_agents)
         metadata = {"agent": type(self), "message": self._messages[-1].content}
-        turn_usage: list[dict[str, Any]] = []
+        progress = executor.Turn(messages=list(self._messages), bindings=self._bindings)
         try:
             with telemetry.span("evoca.agent.message", metadata) as stop:
                 before = sum(1 for message in self._messages if message.type == "assistant")
@@ -376,7 +393,7 @@ class Agent:
                     self._bindings,
                     executor_state,
                     checkpoint,
-                    usage=turn_usage,
+                    progress=progress,
                 )
                 after = sum(1 for message in turn.messages if message.type == "assistant")
                 stop.update(
@@ -391,7 +408,11 @@ class Agent:
             final = self._cancelled or (
                 self._caller_owned and isinstance(error, asyncio.CancelledError)
             )
-            await self._save_cut_short(turn_usage, idle=final)
+            if final:
+                bindings = progress.bindings if conversation_scope else base
+                await self._close_turn(progress, bindings)
+            else:
+                await self._save_cut_short(progress.usage, idle=False)
             raise
 
         if not conversation_scope:
@@ -555,6 +576,23 @@ class Agent:
         if self.store is not None:
             await self.store.save(Payload(agent_id=self.agent_id, **fields))
 
+    async def _close_turn(self, progress: executor.Turn, bindings: Any) -> None:
+        """Saves a turn that was cut off for good as over: the steps it finished,
+        without its checkpoint, and a note telling the model the request was
+        dropped. Its usage entries name the messages they produced."""
+        messages = progress.messages
+        note = _CODE_CANCELLED if messages[-1].type == "assistant" else _REQUEST_CANCELLED
+        self._messages = [*messages, Message("error", note)]
+        self._bindings = bindings
+        self._usage = self._with_usage(progress.usage)
+        try:
+            # Shielded: a second cancellation must not lose what the first left.
+            await asyncio.shield(
+                self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+            )
+        except Exception:
+            _logger.exception("%r could not save the turn it cancelled", self)
+
     async def _save_cut_short(self, spent: Sequence[dict[str, Any]], *, idle: bool) -> None:
         """Saves what a turn or an evaluation that did not finish spent, so rate
         limits count it; `idle` also marks it so nothing runs it again.
@@ -706,7 +744,8 @@ async def start(
       conversation recovery is finishing waits for that turn; and to one
       agent class, so starting another class under an id the store holds a
       conversation for raises `AgentClassMismatch`. A start that does not
-      finish a turn left running, as `resume` does, abandons it. With a
+      finish a turn left running, as `resume` does, closes it, with a note
+      telling the model the request was interrupted. With a
       store that claims ids across processes, as `PostgresStore` does, a
       start while another process runs a turn of the conversation raises
       `ClaimedElsewhere` and leaves nothing running and nothing saved.
@@ -784,7 +823,10 @@ async def start(
         executor_state = state.executor_state if finish and state is not None else None
         agent._messages = [Message("system", system_prompt), *(state.messages if state else ())]
         agent._usage = list((stored.usage if stored else None) or []) if track_usage else None
-        left_behind = not finish and (running or (state is not None and state.executor_state))
+        unfinished = state is not None and state.unfinished_turn
+        left_behind = not finish and (running or unfinished)
+        if unfinished and not finish:
+            agent._messages.append(Message("error", _REQUEST_INTERRUPTED))
         if state is not None:
             agent._base_bindings = state.base_bindings
             agent._bindings = state.bindings
@@ -804,8 +846,8 @@ async def start(
             parent_agent_id=agent.parent_agent_id,
             started_at=datetime.datetime.now(datetime.UTC) if first_start else None,
             usage=agent._usage,
-            # Saved idle and without its checkpoint, so nothing replays it and
-            # it holds no running slot.
+            # Saved idle, closed and without its checkpoint, so nothing replays
+            # it and it holds no running slot.
             **({"status": "idle", "conversation_state": agent._snapshot()} if left_behind else {}),
         )
         # A turn to finish takes the claim over; it is released when that turn ends.

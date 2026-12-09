@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from . import _schema, evaluation, llm, prompt, telemetry
@@ -71,11 +71,11 @@ class Turn:
     `"evals": 1` when the request's action ran code.
     """
 
-    value: Any
-    cancelled: Cancelled | None
-    messages: list[Message]
-    bindings: Any
-    usage: list[dict[str, Any]]
+    value: Any = None
+    cancelled: Cancelled | None = None
+    messages: list[Message] = field(default_factory=list)
+    bindings: Any = None
+    usage: list[dict[str, Any]] = field(default_factory=list)
 
 
 def action_schema(agent: Agent) -> dict[str, Any]:
@@ -118,7 +118,7 @@ async def run(
     executor_state: ExecutorState | None = None,
     checkpoint: Checkpoint | None = None,
     *,
-    usage: list[dict[str, Any]] | None = None,
+    progress: Turn | None = None,
 ) -> Turn:
     """Runs the loop over `messages`, which end with what the model must answer.
 
@@ -126,23 +126,29 @@ async def run(
     under its saved counters, `"completing"` without another model request.
     `checkpoint`, when given, is awaited after every eval result and
     recoverable error with the state to continue from; if it raises, the turn
-    stops there, before the next model request. `usage`, when given, is the
-    list the turn's usage entries are appended to as they arrive, so the
-    caller still has them when the turn is cut short.
+    stops there, before the next model request. `progress`, when given, is
+    the `Turn` the loop keeps up to date as it goes and returns, so a caller
+    whose turn is cut short still has what it did: the messages so far, the
+    variables of the last step that finished, and the usage of the requests
+    that answered. Its last message is the assistant's while that message's
+    code runs.
     """
     config = agent.effective_config
-    conversation = list(messages)
-    usage = [] if usage is None else usage
+    turn = Turn() if progress is None else progress
+    turn.messages[:] = messages
+    turn.bindings = bindings
+    conversation, usage = turn.messages, turn.usage
     iteration = retries = 0
 
     if executor_state is not None:
         if executor_state.phase == "completing":
-            return Turn(None, None, conversation, bindings, usage)
+            return turn
         iteration, retries = executor_state.iteration, executor_state.retries
     llm.resolve(config.model)
 
     def finished(value: Any = None, cancelled: Cancelled | None = None) -> Turn:
-        return Turn(value, cancelled, conversation, bindings, usage)
+        turn.value, turn.cancelled = value, cancelled
+        return turn
 
     while True:
         if iteration >= config.max_iterations:
@@ -172,6 +178,7 @@ async def run(
                         failure = str(error)
                     else:
                         bindings = None if config.binding_scope == "iteration" else result.bindings
+                        turn.bindings = bindings
                         text = evaluation.format_result(result, bindings, agent)
                         conversation.append(Message("eval_result", text))
                         if kind == "eval_and_complete":

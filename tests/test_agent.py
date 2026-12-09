@@ -916,7 +916,9 @@ class TestAbandonedTurns:
         payload = await store.get("chat")
         assert sum(entry.get("total_tokens", 0) for entry in payload.usage) == 40_000
         assert sum(entry.get("evals", 0) for entry in payload.usage) == 2
-        assert {entry["message_index"] for entry in payload.usage} == {None}
+        assert [entry["message_index"] for entry in payload.usage] == [1, 3]
+        types = [message.type for message in payload.conversation_state.messages]
+        assert types == ["user", "assistant", "eval_result", "assistant", "eval_result", "error"]
 
     async def test_a_turn_cancelled_on_purpose_is_not_finished_again(self, model):
         store = evoca.InMemoryStore()
@@ -930,6 +932,83 @@ class TestAbandonedTurns:
         assert await evoca.recover_interrupted([store], scan_limit=10) == []
         await (await evoca.resume("chat", store=store)).stop()
         assert len(model.requests) == 1
+
+    async def test_a_cancelled_turn_is_closed_so_the_next_turn_reads_that_it_was_dropped(
+        self, model
+    ):
+        store = evoca.InMemoryStore()
+        model.answers(continue_with("x = 1"), hang)
+        agent = await evoca.start(
+            MathAgent, store=store, agent_id="chat", binding_scope="conversation"
+        )
+        agent.cast("refund every order")
+        await wait_until(lambda: len(model.requests) == 2)
+        agent.cancel()
+        await agent.wait()
+        state = (await store.get("chat")).conversation_state
+        assert [message.type for message in state.messages] == [
+            "user",
+            "assistant",
+            "eval_result",
+            "error",
+        ]
+        assert state.messages[-1].content == (
+            "This request was cancelled before it finished. Do not continue it unless you are "
+            "asked again."
+        )
+        assert not state.unfinished_turn and state.executor_state is None
+
+        model.answers(reply("ok"))
+        resumed = await evoca.resume("chat", store=store, binding_scope="conversation")
+        assert await resumed.call("what is my balance?") == "ok"
+        sent = [message.type for message in model.requests[-1]["messages"][1:]]
+        assert sent == ["user", "assistant", "eval_result", "error", "user"]
+        assert "```\n1\n```" in await resumed.eval("x")
+
+    async def test_a_turn_cancelled_while_its_code_ran_keeps_the_code_and_says_it_stopped(
+        self, model
+    ):
+        GateTool.entered = asyncio.Event()
+        store = evoca.InMemoryStore()
+        model.answers(continue_with("await GateTool.hold()", total_tokens=5))
+        agent = await evoca.start(GateAgent, store=store, agent_id="gate")
+        agent.cast("hold the gate")
+        await asyncio.wait_for(GateTool.entered.wait(), 5)
+        agent.cancel()
+        await agent.wait()
+        payload = await store.get("gate")
+        messages = payload.conversation_state.messages
+        assert [message.type for message in messages] == ["user", "assistant", "error"]
+        assert "GateTool.hold()" in messages[1].content
+        assert messages[-1].content.startswith(
+            "The code above was stopped before it finished, because the request was cancelled."
+        )
+        assert [(entry["message_index"], entry["total_tokens"]) for entry in payload.usage] == [
+            (1, 5)
+        ]
+
+    async def test_a_cancelled_turn_stays_over_when_a_limiter_marks_the_row_running(self, model):
+        GateTool.entered = asyncio.Event()
+        store = evoca.InMemoryStore()
+        limit = RateLimit(
+            limiter=evoca.InMemoryRateLimiter(store),
+            rules=[Rule({"user": "u1"}, Policy(window_seconds=60, max_running_agents=5))],
+        )
+        model.answers(hang)
+        agent = await evoca.start(GateAgent, store=store, agent_id="chat", rate_limit=limit)
+        agent.cast("refund everything")
+        await wait_until(lambda: len(model.requests) == 1)
+        agent.cancel()
+        await agent.wait()
+
+        resumed = await evoca.resume("chat", store=store, rate_limit=limit)
+        evaluation = asyncio.create_task(resumed.eval("await GateTool.hold()"))
+        await asyncio.wait_for(GateTool.entered.wait(), 5)
+        assert (await store.get("chat")).status == "running"
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        evaluation.cancel()
+        await resumed.stop()
+        assert model.requests[1:] == []
 
     async def test_a_turn_its_process_never_finished_is_left_for_recovery(self, model):
         store = evoca.InMemoryStore()
@@ -999,8 +1078,11 @@ class TestAbandonedTurns:
         assert payload.status == "idle"
         assert payload.conversation_state.executor_state is None
         assert [message.content for message in payload.conversation_state.messages] == [
-            "interrupted"
+            "interrupted",
+            "This request was interrupted before it finished. Do not continue it unless you are "
+            "asked again.",
         ]
+        assert payload.conversation_state.messages[-1].type == "error"
         model.answers(reply("ok"))
         assert await evoca.execute(MathAgent, "hi", store=store, rate_limit=limit) == "ok"
         await chat_a.stop()

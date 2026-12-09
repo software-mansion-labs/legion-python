@@ -5,6 +5,7 @@
 The first release: [Legion](https://github.com/software-mansion/legion)'s agents for Python applications. An agent answers by writing Python that calls your tools, and the code runs in [Monty](https://github.com/pydantic/monty), one worker process per evaluation.
 
 - **Agents** - `evoca.start` and `evoca.execute`, composed with `parallel` and `pipeline`; sub-agents through `AgentTool`, and a person in the loop through `HumanTool`
+- **Cancellation** - `Agent.cancel`, and any cancellation of an agent `execute` or `async with` owns, ends its turn for good: the conversation keeps the steps it finished and a note telling the model the request was dropped, so neither `resume`, recovery nor the next turn takes it up again. A turn a crash left behind is closed the same way by the next start of its id
 - **MCP server** - `evoca.mcp.MCPServer` serves an agent to MCP hosts as `repl` and `help` tools, over stdio or Streamable HTTP; needs the `mcp` extra
 - **Persistence** - `InMemoryStore`, and `evoca.postgres.PostgresStore`, whose step checkpoints let `evoca.recover_interrupted` finish turns a crash cut short; needs the `postgres` extra
 - **Several processes** - with `PostgresStore`, every turn claims its conversation for its process with an advisory lock, so a turn that would overlap one in another process fails with `ClaimedElsewhere` instead of running twice, and `recover_interrupted` skips the turns live processes are running, so every process of a rolling deploy can run it on boot
