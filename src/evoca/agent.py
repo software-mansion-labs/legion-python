@@ -807,6 +807,7 @@ async def start(
     _mode: StartMode = "normal",
     _owner: Agent | None = None,
     _eval_history: int | None = None,
+    _asks_model: bool = False,
     **config: Any,
 ) -> Agent:
     """Starts a long-lived agent that keeps its conversation across calls.
@@ -873,6 +874,10 @@ async def start(
                 f"this agent already runs {running} sub-agents, as many as it may at once "
                 "(max_sub_agents); wait for one to finish, or stop one with stop()"
             )
+    if _asks_model:
+        # A run that will ask its model fails here on one it cannot reach,
+        # before the start saves a row or takes a slot of a rate limit.
+        llm.resolve(resolved_config.model)
     agent = agent_class(_Start(agent_id, enclosing, store, resolved_limit, resolved_config))
     agent._mode = _mode
     agent._eval_history = _eval_history

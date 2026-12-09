@@ -300,6 +300,8 @@ class TestConfigValidation:
         model.answers(reply("answered"))
         assert await evoca.execute(MathAgent, "hi", store=store, agent_id="chat") == "answered"
         assert agent.running
+        with pytest.raises(TypeError, match="unknown config keys: max_iteratons"):
+            await evoca.execute(MathAgent, "hi", store=store, agent_id="chat", max_iteratons=3)
 
     async def test_unknown_config_keys_are_refused(self):
         with pytest.raises(TypeError, match="unknown config keys: bogus"):

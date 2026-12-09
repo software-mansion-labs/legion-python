@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import config as configuration
-from . import llm
 from .agent import Agent, class_named, current_agent, lookup, start, valid_agent_id
 from .errors import AlreadyStarted, Cancelled, ClaimedElsewhere, NotRecoverable, NotResumable
 from .rate_limiter import RateLimit
@@ -41,15 +40,8 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     `LookupError`, `ImportError` or SDK error, such as `openai.OpenAIError`,
     of a model it cannot reach at all.
     """
-    running = lookup(options["agent_id"]) if options.get("agent_id") is not None else None
-    if running is not None:
-        return await running.call(task)
-    # A run always asks its model, so a model it cannot reach fails here,
-    # before the start saves a row or takes a slot of a rate limit.
-    overrides = {"model": options["model"]} if "model" in options else {}
-    llm.resolve(configuration.resolve(agent_class.config, overrides).model)
     try:
-        agent = await start(agent_class, **options)
+        agent = await start(agent_class, **options, _asks_model=True)
     except AlreadyStarted as error:
         return await error.agent.call(task)
 
