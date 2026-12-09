@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pprint
+
 import evoca
 from evoca import Agent, AgentTool, Config, Tool, prompt
 from evoca.evaluation import format_error, format_result
@@ -168,7 +170,7 @@ class TestFormatting:
 
     async def test_the_value_and_the_variables_are_truncated(self):
         text = await self.formatted("a" * 500, max_message_length=50)
-        assert "[... truncated" in text and "a" * 100 not in text
+        assert "[... cut at 50 bytes; the value is larger ...]" in text and "a" * 100 not in text
         text = await self.formatted(
             1, [f"variable_{index}" for index in range(1000)], max_message_length=200
         )
@@ -184,15 +186,28 @@ class TestFormatting:
                 return "item"
 
         text = await self.formatted([Counted()] * 1_000_000, max_message_length=1_000)
-        assert "[item, item," in text and "[... truncated" in text
+        assert "[item, item," in text and "[... cut at 1000 bytes; the value is larger ...]" in text
         assert len(shown) < 1_000
+
+    async def test_a_value_cut_as_it_is_written_says_where_not_how_much(self):
+        text = await self.formatted(list(range(1_500_000)), max_message_length=40_000)
+        assert "[... cut at 40000 bytes; the value is larger ...]" in text
+        assert "truncated" not in text
+        assert len(text.split("```")[1].split("\n\n[...")[0].encode()) <= 40_001
+
+    async def test_a_value_laid_out_past_the_limit_says_how_much_was_dropped(self):
+        value = [{"id": index, "title": f"Talk {index}"} for index in range(20)]
+        limit = len(repr(value)) + 10
+        text = await self.formatted(value, max_message_length=limit)
+        dropped = len(pprint.pformat(value, width=100).encode()) - limit
+        assert f"[... truncated {dropped} bytes ...]" in text
 
     async def test_plain_values_are_shown_as_python_writes_them(self):
         value = {"a": (1,), "b": {2}, "c": [b"x", None, 1.5, True], "d": set(), "e": ()}
         assert repr(value) in await self.formatted(value)
         assert repr(frozenset({3})) in await self.formatted(frozenset({3}))
         cut = await self.formatted(["x" * 100_000], max_message_length=100)
-        assert cut.count("x") <= 100 and "[... truncated" in cut
+        assert cut.count("x") <= 100 and "[... cut at 100 bytes" in cut
 
     async def test_a_long_string_is_shown_whole_under_the_limit(self):
         text = await self.formatted("a" * 10_000)

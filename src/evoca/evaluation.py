@@ -113,7 +113,7 @@ def format_result(evaluation: Evaluation, bindings: Any, agent: Agent) -> str:
     the code printed, and the variables now in scope, each cut to `max_message_length`."""
     config = agent.effective_config
     max_length = config.max_message_length
-    value = truncate(_show(evaluation.value, max_length), max_length)
+    value = _show(evaluation.value, max_length)
     text = f"Code executed successfully. Result:\n```\n{value}\n```\n"
 
     if evaluation.output:
@@ -126,9 +126,10 @@ def format_result(evaluation: Evaluation, bindings: Any, agent: Agent) -> str:
 
 
 def _show(value: Any, max_length: int | None) -> str:
-    """The value as Python writes it, laid out over lines when long. Past
-    `max_length` it is cut as it is written, so a huge value costs no more
-    than the text shown of it."""
+    """The value as Python writes it, laid out over lines when long, and cut to
+    `max_length` bytes. A value too long to show is cut as it is written, so a
+    huge one costs no more than the text shown of it; how much of it is left
+    out is then not known, and the notice says only where it was cut."""
     if max_length is None:
         shown = repr(value)
     else:
@@ -136,10 +137,11 @@ def _show(value: Any, max_length: int | None) -> str:
         for piece in _pieces(value, max_length):
             shown += piece
             if len(shown) > max_length:
-                return shown
-    if len(shown) <= 100 or isinstance(value, (str, bytes, int, float)):
-        return shown
-    return pprint.pformat(value, width=100)
+                kept = shown.encode("utf-8", "replace")[:max_length].decode("utf-8", "ignore")
+                return f"{kept}\n\n[... cut at {max_length} bytes; the value is larger ...]"
+    if len(shown) > 100 and not isinstance(value, (str, bytes, int, float)):
+        shown = pprint.pformat(value, width=100)
+    return truncate(shown, max_length)
 
 
 def _pieces(value: Any, limit: int) -> Iterator[str]:

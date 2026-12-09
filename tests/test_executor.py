@@ -333,8 +333,9 @@ class TestMessageLength:
             message for message in turn.messages if message.type in ("eval_result", "error")
         ]
         assert [message.type for message in feedback] == ["eval_result", "error"]
+        assert "[... cut at 200 bytes; the value is larger ...]" in feedback[0].content
+        assert "[... truncated" in feedback[1].content
         for message in feedback:
-            assert "[... truncated" in message.content
             assert len(message.content) < 1000
 
 
