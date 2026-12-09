@@ -9,6 +9,7 @@ import datetime
 import decimal
 import enum
 import os
+import sys
 import threading
 import time
 
@@ -625,6 +626,15 @@ class TestHostileShapes:
         code = "big = 'x' * 1_000_000\nfor index in range(50):\n    EchoTool.take(big)\n1"
         message = await error_of(code, [EchoTool()], max_memory=20_000_000)
         assert "pending tool calls hold" in message
+
+    @pytest.mark.parametrize("container", [dict, list, set])
+    def test_pending_arguments_are_sized_as_the_host_holds_them(self, container):
+        many = [container() for _ in range(1000)]
+        assert sandboxes._size(many) == sys.getsizeof(many) + 1000 * sys.getsizeof(container())
+        text = "x" * 100
+        assert sandboxes._size({"key": text}) == sum(
+            map(sys.getsizeof, [{"key": text}, "key", text])
+        )
 
     async def test_blocking_tools_run_on_threads_of_their_own(self):
         assert (await value_of("EchoTool.thread()", [EchoTool()])).startswith("evoca-tool")

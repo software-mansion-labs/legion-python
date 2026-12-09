@@ -30,6 +30,7 @@ import functools
 import inspect
 import logging
 import pathlib
+import sys
 import typing
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
@@ -527,22 +528,18 @@ def _from_sandbox(value: Any, *, references: bool = False) -> Any:
 
 
 def _size(value: Any) -> int:
-    """Roughly the bytes `value` holds as data: its text and bytes, and a word per item."""
+    """The bytes `value` takes on the host: `sys.getsizeof` of every object it
+    holds, which counts a container's slots as well as its own header."""
     total = 0
     stack = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, (str, bytes)):
-            total += len(item)
-        elif isinstance(item, Mapping):
-            total += 8 * len(item)
+        total += sys.getsizeof(item)
+        if isinstance(item, Mapping):
             stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, (list, tuple, set, frozenset)):
-            total += 8 * len(item)
             stack.extend(item)
-        else:
-            total += 8
     return total
 
 
