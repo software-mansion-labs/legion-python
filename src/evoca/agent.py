@@ -12,7 +12,7 @@ import secrets
 import time
 import warnings
 import weakref
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol, Self
 
@@ -369,7 +369,15 @@ class Agent:
             self._messages.append(Message("user", content))
             # Saved before the turn runs, so views built on the store show the
             # message without waiting for the answer.
-            await self._save(conversation_state=self._snapshot(), status="running")
+            try:
+                await self._save(conversation_state=self._snapshot(), status="running")
+            except BaseException as error:
+                if self._final(error):
+                    unstarted = executor.Turn(
+                        messages=list(self._messages), bindings=self._bindings
+                    )
+                    await self._close_turn(unstarted, self._bindings)
+                raise
             return await self._run_turn(None)
         finally:
             await self._release()
@@ -413,12 +421,7 @@ class Agent:
                     bindings=turn.bindings,
                 )
         except BaseException as error:
-            # Read here, not where the cancellation came from, so the order in
-            # which a shutdown cancels the caller and the agent does not matter.
-            final = self._cancelled or (
-                self._caller_owned and isinstance(error, asyncio.CancelledError)
-            )
-            if final:
+            if self._final(error):
                 bindings = progress.bindings if conversation_scope else base
                 await self._close_turn(progress, bindings)
             else:
@@ -431,7 +434,9 @@ class Agent:
         self._messages = turn.messages
         self._bindings = turn.bindings if conversation_scope else base
         self._usage = self._with_usage(turn.usage)
-        await self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+        await _through_cancellation(
+            self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+        )
 
         if turn.cancelled is not None:
             raise turn.cancelled
@@ -603,6 +608,13 @@ class Agent:
         if self.store is not None:
             await self.store.save(Payload(agent_id=self.agent_id, **fields))
 
+    def _final(self, error: BaseException) -> bool:
+        """Whether `error` ends the turn under way for good: any error once the
+        agent was cancelled, and a cancellation of an agent its caller owns.
+        Read where the turn stops, not where the cancellation came from, so the
+        order in which a shutdown cancels the caller and the agent does not matter."""
+        return self._cancelled or (self._caller_owned and isinstance(error, asyncio.CancelledError))
+
     async def _close_turn(self, progress: executor.Turn, bindings: Any) -> None:
         """Saves a turn that was cut off for good as over: the steps it finished,
         without its checkpoint, and a note telling the model the request was
@@ -613,8 +625,7 @@ class Agent:
         self._bindings = bindings
         self._usage = self._with_usage(progress.usage)
         try:
-            # Shielded: a second cancellation must not lose what the first left.
-            await asyncio.shield(
+            await _through_cancellation(
                 self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
             )
         except Exception:
@@ -633,8 +644,7 @@ class Agent:
         if not fields:
             return
         try:
-            # Shielded: a second cancellation must not lose what the first left.
-            await asyncio.shield(self._save(**fields))
+            await _through_cancellation(self._save(**fields))
         except Exception:
             _logger.exception("%r could not save what its unfinished turn spent", self)
 
@@ -712,6 +722,21 @@ def _shifted(entry: dict[str, Any], dropped: int) -> dict[str, Any]:
     if not isinstance(index, int):
         return entry
     return {**entry, "message_index": index - dropped if index >= dropped else None}
+
+
+async def _through_cancellation(save: Awaitable[None]) -> None:
+    """Awaits `save` to its end through one cancellation of the caller, then
+    raises that cancellation: a save cut off half-way leaves the store not
+    knowing whether it happened, and the turn's claim is released only after.
+    A second cancellation goes through at once and leaves the save running."""
+    saving = asyncio.ensure_future(save)
+    try:
+        await asyncio.shield(saving)
+    except asyncio.CancelledError:
+        if saving.done():
+            raise
+        await asyncio.shield(saving)
+        raise
 
 
 def _in_background(coroutine: Any) -> None:

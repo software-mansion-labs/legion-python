@@ -914,6 +914,28 @@ class TestLifecycle:
         assert len([message for message in agent.messages if message.type == "user"]) == 2
 
 
+class SlowSaveStore(evoca.InMemoryStore):
+    """Holds the first save that `slow` picks until `release` is set: before
+    writing it, or after, as a reply slow to come back."""
+
+    def __init__(self, slow, *, after_writing=False):
+        super().__init__()
+        self.slow = slow
+        self.after_writing = after_writing
+        self.slowed = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def save(self, payload):
+        held = not self.slowed.is_set() and self.slow(payload)
+        if held and self.after_writing:
+            await super().save(payload)
+        if held:
+            self.slowed.set()
+            await self.release.wait()
+        if not (held and self.after_writing):
+            await super().save(payload)
+
+
 class TestAbandonedTurns:
     async def test_a_turn_given_up_on_keeps_the_usage_it_spent(self, model):
         store = evoca.InMemoryStore()
@@ -1071,6 +1093,59 @@ class TestAbandonedTurns:
             await asyncio.sleep(0)
             expected = "running" if pattern == "start and call" else "idle"
             assert (await store.get(agent_id)).status == expected, round_index
+
+    @pytest.mark.parametrize("how", ["cancel", "execute at shutdown"])
+    async def test_a_turn_cut_off_for_good_in_its_opening_save_is_closed(self, model, how):
+        store = SlowSaveStore(lambda payload: payload.status == "running", after_writing=True)
+        model.answers(reply("refunded"))
+        if how == "cancel":
+            agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+            agent.cast("refund every order")
+            await store.slowed.wait()
+            agent.cancel()
+        else:
+            caller = asyncio.create_task(
+                evoca.execute(MathAgent, "refund every order", store=store, agent_id="chat")
+            )
+            await store.slowed.wait()
+            agent = evoca.lookup("chat")
+            assert agent is not None and agent._task is not None
+            for task in (agent._task, caller):
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        await agent._stopped.wait()
+        payload = await store.get("chat")
+        assert payload.status == "idle"
+        assert [message.type for message in payload.conversation_state.messages] == [
+            "user",
+            "error",
+        ]
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        assert model.requests == []
+
+    async def test_a_cancel_in_the_closing_save_still_saves_the_answer(self, model):
+        store = SlowSaveStore(
+            lambda payload: (
+                payload.status == "idle" and bool(payload.conversation_state.messages)
+                if payload.conversation_state is not None
+                else False
+            )
+        )
+        model.answers(reply("refunded"))
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        agent.cast("refund every order")
+        await store.slowed.wait()
+        agent.cancel()
+        store.release.set()
+        await agent._stopped.wait()
+        payload = await store.get("chat")
+        assert payload.status == "idle"
+        assert [message.content for message in payload.conversation_state.messages][-1] == (
+            json.dumps({"action": "return", "code": "", "result": "refunded"})
+        )
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        assert len(model.requests) == 1
 
     async def test_a_normal_start_over_an_interrupted_turn_leaves_it_behind(self, model):
         store = evoca.InMemoryStore()
