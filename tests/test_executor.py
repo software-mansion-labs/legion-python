@@ -394,6 +394,16 @@ class TestSchema:
             == "the result has 'extra', which the schema does not allow"
         )
         assert _schema.mismatch({"extra": 1}, {"type": "object", "properties": {}}) is None
+        patterned = {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "patternProperties": {"^x-": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        assert _schema.mismatch({"id": 1, "x-trace": "abc"}, patterned) is None
+        assert _schema.mismatch({"id": "one", "x-trace": "abc"}, patterned) == (
+            "result['id'] should be integer, got 'one'"
+        )
         nested = {
             "type": "array",
             "items": {"type": "object", "properties": {"id": {"type": "integer"}}},

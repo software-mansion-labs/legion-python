@@ -22,7 +22,9 @@ def mismatch(value: Any, schema: Mapping[str, Any]) -> str | None:
 
     Checks `type`, `enum`, `const`, `properties`, `required`,
     `additionalProperties`, `items`, `anyOf`, `oneOf` (as `anyOf`) and `$ref`s
-    into the schema's `$defs`. Other keywords pass.
+    into the schema's `$defs`. Other keywords pass. `patternProperties` is not
+    checked, so in a schema that has it, keys outside `properties` pass too,
+    whatever `additionalProperties` says.
     """
     return _check(value, schema, schema, "result")
 
@@ -58,7 +60,7 @@ def _check(value: Any, schema: Any, root: Mapping[str, Any], path: str) -> str |
     if isinstance(value, Mapping):
         properties = schema.get("properties")
         properties = properties if isinstance(properties, Mapping) else {}
-        additional = schema.get("additionalProperties")
+        additional = None if "patternProperties" in schema else schema.get("additionalProperties")
         for required in schema.get("required") or ():
             if required not in value:
                 return f"{name} is missing {required!r}"
