@@ -252,6 +252,8 @@ class TestConfigValidation:
             ("max_bindings_bytes", [0]),
             ("sub_agent_idle_timeout", [0]),
             ("max_sub_agents", [None, -1, 1.5]),
+            ("max_iterations", [0, -1, True, 2.0]),
+            ("max_retries", [-1, None]),
             ("sandbox_max_memory", [0]),
             ("tool_docs", ["ondemand"]),
             ("binding_scope", ["forever"]),
@@ -263,7 +265,13 @@ class TestConfigValidation:
                 await evoca.start(MathAgent, **{key: value})
 
     async def test_good_limits_are_accepted(self):
-        for options in ({"idle_timeout": None}, {"idle_timeout": 50}, {"max_sub_agents": 0}):
+        for options in (
+            {"idle_timeout": None},
+            {"idle_timeout": 50},
+            {"max_sub_agents": 0},
+            {"max_retries": 0},
+            {"max_iterations": 1},
+        ):
             agent = await evoca.start(MathAgent, **options)
             await agent.stop()
 

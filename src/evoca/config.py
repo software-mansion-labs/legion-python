@@ -31,7 +31,7 @@ class Config:
     """A `provider:model` string, resolved by `evoca.llm`."""
 
     max_iterations: int = 10
-    """Code executions the model may make in one turn before it is cancelled."""
+    """Code executions the model may make in one turn before it is cancelled. At least 1."""
 
     max_retries: int = 3
     """Failed steps in a row, a bad response or code that raised, before the turn is cancelled."""
@@ -160,10 +160,13 @@ def validate(config: Config) -> None:
         value = getattr(config, name)
         if value is not None and not isinstance(value, int):
             raise ValueError(f"expected {name} to be a positive integer or None, got: {value!r}")
-    for name in ("max_sub_agents", "max_iterations", "max_retries"):
+    for name in ("max_sub_agents", "max_retries"):
         value = getattr(config, name)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"expected {name} to be a non-negative integer, got: {value!r}")
+    value = config.max_iterations
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"expected max_iterations to be a positive integer, got: {value!r}")
     if config.sandbox_max_memory is not None and config.sandbox_max_memory <= 0:
         raise ValueError(
             "expected sandbox_max_memory to be a positive number of bytes, or None to lift the "
