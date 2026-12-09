@@ -26,6 +26,7 @@ from evoca import (
     Rule,
     Text,
     Tool,
+    telemetry,
 )
 from evoca.agent import class_name
 from evoca.messages import Message
@@ -1168,6 +1169,7 @@ class TestAbandonedTurns:
         agent.cast("refund every order")
         await store.slowed.wait()
         agent.cancel()
+        await asyncio.sleep(0)
         agent.cancel()
         await asyncio.sleep(0.05)
         assert agent.running
@@ -1192,6 +1194,37 @@ class TestAbandonedTurns:
         )
         assert await evoca.recover_interrupted([store], scan_limit=10) == []
         assert len(model.requests) == 2
+
+    async def test_a_shutdown_that_cancels_the_closing_save_before_it_begins_saves(self, model):
+        store = evoca.InMemoryStore()
+        model.answers(reply("refunded"))
+        test_task = asyncio.current_task()
+
+        def cancel_every_other_task():
+            for task in asyncio.all_tasks():
+                if task is not test_task:
+                    task.cancel()
+
+        # Called as the turn's span ends, the closing save's task is made in the
+        # same pass, so this runs before its first step, as asyncio.run's end may.
+        telemetry.attach(
+            "shutdown",
+            ["evoca.agent.message.stop"],
+            lambda *event: asyncio.get_running_loop().call_soon(cancel_every_other_task),
+        )
+        try:
+            agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+            agent.cast("refund every order")
+            await agent._stopped.wait()
+        finally:
+            telemetry.detach("shutdown")
+        payload = await store.get("chat")
+        assert payload.status == "idle"
+        assert [message.type for message in payload.conversation_state.messages] == [
+            "user",
+            "assistant",
+        ]
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
 
     async def test_a_normal_start_over_an_interrupted_turn_leaves_it_behind(self, model):
         store = evoca.InMemoryStore()

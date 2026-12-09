@@ -613,25 +613,23 @@ class Agent:
         """Saves `fields` to the end through any cancellation, then raises the
         first: a save cut off half-way leaves the store not knowing whether it
         happened, and the agent stops and gives back its claim only after it.
-        A save is an upsert, so one that a shutdown cancels too is made again."""
-
-        async def saved() -> None:
-            try:
-                await self._save(**fields)
-            except asyncio.CancelledError:
-                await self._save(**fields)
-                raise
-
-        saving = asyncio.ensure_future(saved())
+        A save is an upsert, so one that a shutdown cancels, even before it has
+        begun, is made once more in a task of its own, which that shutdown
+        does not know of."""
+        saving = asyncio.ensure_future(self._save(**fields))
+        retried = False
         cancellation: asyncio.CancelledError | None = None
-        while not saving.done():
+        while True:
             try:
                 await asyncio.shield(saving)
+                break
             except asyncio.CancelledError as error:
-                if saving.done():
-                    raise
                 cancellation = cancellation or error
-        saving.result()
+                if saving.cancelled() and not retried:
+                    retried = True
+                    saving = asyncio.ensure_future(self._save(**fields))
+                elif saving.done():
+                    raise
         if cancellation is not None:
             raise cancellation
 
