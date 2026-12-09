@@ -30,7 +30,7 @@ from evoca import (
     Rule,
     Tool,
 )
-from evoca.mcp import MCPServer, SessionContext
+from evoca.mcp import MCPServer, SessionContext, _EvaluationSlots, _Slot
 from evoca.sandbox import PythonSandbox
 from tests.support import (
     ClaimingStore,
@@ -576,6 +576,23 @@ class TestAnonymousSessions:
         ):
             await server.repl("1", session())
         assert server.anonymous_agent("session-1") is None and evoca.agent._agents == {}
+
+
+class TestEvaluationSlots:
+    async def test_a_waiter_cancelled_as_a_slot_frees_leaves_it_to_the_next(self):
+        slots = _EvaluationSlots(1, 1)
+        holder = _Slot(slots, ("host", None, "alice"))
+        assert await holder.take()
+        waiter = _Slot(slots, ("host", None, "bob"))
+        waiting = asyncio.create_task(waiter.take())
+        await asyncio.sleep(0)
+        # In one pass, before the waiter's task runs again: its agent is
+        # cancelled as the holder's code ends.
+        waiting.cancel()
+        holder.give_back()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert await asyncio.wait_for(_Slot(slots, ("host", None, "carol")).take(), 1)
 
 
 class TestNamedSessions:

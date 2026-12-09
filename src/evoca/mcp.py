@@ -86,9 +86,10 @@ stdio there is one caller and one agent, whatever the revision.
   wait for one of its own to end. The principal is the caller the
   `token_verifier` vouched for: the token's client id, issuer (its `iss`
   claim) and subject together, as the MCP SDK's `principal_components`
-  reads them, so one user through two clients counts as two. Without a
-  token, as over stdio or HTTP without a `token_verifier`, there is no
-  principal and no cap of this kind.
+  reads them, so one user through two clients counts as two. A verifier
+  that leaves `subject` unset makes every user of one client a single
+  principal, so set it. Without a token, as over stdio or HTTP without a
+  `token_verifier`, there is no principal and no cap of this kind.
 - Hosts read only so much of the instructions and of a tool description;
   Claude Code cuts both at 2,048 characters. The server logs a warning when
   either is longer than `instructions_budget`.
@@ -620,7 +621,11 @@ class _EvaluationSlots:
             if left:
                 self._taken_by[principal] = left
         for slot in list(self.waiting):
-            if self.free(slot.principal):
+            # A waiter whose task was cancelled leaves the queue only when the
+            # task next runs, which may be after this.
+            if slot.granted.done():
+                self.waiting.remove(slot)
+            elif self.free(slot.principal):
                 self.waiting.remove(slot)
                 self.grant(slot.principal)
                 slot.granted.set_result(True)
