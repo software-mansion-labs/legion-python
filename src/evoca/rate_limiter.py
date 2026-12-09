@@ -41,8 +41,9 @@ already allowed. Rules are not persisted, so pass `rate_limit` to `resume`
 again.
 
 `InMemoryRateLimiter` counts within one process. `PostgresRateLimiter` in
-`evoca.postgres` counts across every process that shares the table. To
-keep the state elsewhere, implement `RateLimiter.enforce`.
+`evoca.postgres` counts across every process that shares the table, except
+`max_running_agents`, which it caps per process. To keep the state
+elsewhere, implement `RateLimiter.enforce`.
 """
 
 from __future__ import annotations

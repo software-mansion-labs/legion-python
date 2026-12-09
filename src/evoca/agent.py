@@ -233,7 +233,9 @@ class Agent:
         The turn is closed: the steps it finished and what it spent are saved,
         with a note telling the model the request was cancelled, and it is
         marked idle, so neither `resume` nor recovery runs it again and the
-        next turn's model does not carry it on. An agent stopped any other
+        next turn's model does not carry it on. If that closing save fails,
+        the error is logged and the row keeps what the store last had, so
+        `resume` or recovery can run the turn again. An agent stopped any other
         way mid-turn, as by its event loop shutting down, leaves the turn
         running for them to finish, unless its caller owns it: an agent
         `execute` started, or one used as an `async with` block, ends its turn

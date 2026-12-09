@@ -31,7 +31,8 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
 
     The temporary agent belongs to the caller, so a cancelled run is over, as
     after `Agent.cancel`, whether the cancellation reaches the caller or the
-    agent first, as at shutdown: neither `resume` nor recovery runs it again.
+    agent first, as at shutdown: neither `resume` nor recovery runs it again,
+    unless its closing save fails (see `Agent.cancel`).
 
     Raises what `Agent.call` raises: a `Cancelled` subclass when the turn
     ends without an answer, `MaxIterationsReached`, `MaxRetriesReached` or
@@ -118,8 +119,8 @@ async def resume(agent_id: str, **options: Any) -> Agent:
     row left `running`, as a crash leaves it - the agent first finishes that
     turn in the background: from a saved checkpoint when the store keeps
     them, or from the user's message with nothing after it. A turn stopped on
-    purpose, with `Agent.cancel`, is not run again. If a running agent
-    already owns the id, that agent is returned.
+    purpose, with `Agent.cancel`, is not run again once its closing save
+    succeeded. If a running agent already owns the id, that agent is returned.
 
     `options` are those of `start`. Rate-limit rules and the vault are not
     stored, so pass `rate_limit` and `vault` again. Raises `NotResumable`
