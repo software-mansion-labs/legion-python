@@ -293,6 +293,14 @@ class TestConfigValidation:
             await evoca.execute(MathAgent, "hi", store=store, rate_limit=limit)
         assert await store.list(10) == []
 
+    async def test_a_run_sent_to_a_running_agent_uses_that_agents_model(self, model):
+        store = evoca.InMemoryStore()
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        evoca.configure(model="nowhere:x")
+        model.answers(reply("answered"))
+        assert await evoca.execute(MathAgent, "hi", store=store, agent_id="chat") == "answered"
+        assert agent.running
+
     async def test_unknown_config_keys_are_refused(self):
         with pytest.raises(TypeError, match="unknown config keys: bogus"):
             await evoca.start(MathAgent, bogus=True)

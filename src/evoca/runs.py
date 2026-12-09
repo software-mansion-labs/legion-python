@@ -41,6 +41,9 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     `LookupError`, `ImportError` or SDK error, such as `openai.OpenAIError`,
     of a model it cannot reach at all.
     """
+    running = lookup(options["agent_id"]) if options.get("agent_id") is not None else None
+    if running is not None:
+        return await running.call(task)
     # A run always asks its model, so a model it cannot reach fails here,
     # before the start saves a row or takes a slot of a rate limit.
     overrides = {"model": options["model"]} if "model" in options else {}
@@ -154,10 +157,10 @@ async def recover(agent_id: str, **options: Any) -> None:
     Only a root agent's row left `running` mid-turn is recovered: sub-agents
     are not restarted, since their parent replays the code that started them,
     and a row an interrupted `Agent.eval` left running had no turn of the
-    agent's own model under way. `options` are those of `start`; the turn is
-    not rate limited unless they give `rate_limit`, since it finishes work
-    that was already allowed, and the vault is not stored, so pass `vault`
-    again.
+    agent's own model under way. `options` are those of `start`. The turn is
+    not rate limited, since it finishes work that was already allowed; a
+    `rate_limit` given applies only to the sub-agents it starts. The vault
+    is not stored, so pass `vault` again.
 
     The turn runs under the claim on the id that every turn takes, with a
     store that claims ids across processes as `PostgresStore` does, so a
@@ -215,7 +218,8 @@ async def recover_interrupted(
     The vault and rate-limit rules are not stored, so a recovered turn runs
     with neither unless `start_options` gives them: it is called with each
     stored conversation about to be recovered and returns the options of
-    `start` to recover it with, such as `vault`, `rate_limit` or config:
+    `start` to recover it with, such as `vault`, config, or `rate_limit` for
+    the sub-agents the turn starts, as `recover` takes them:
 
         def start_options(payload):
             return {"vault": {"user": users[payload.agent_id]}}
