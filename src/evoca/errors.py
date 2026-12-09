@@ -86,6 +86,19 @@ class AlreadyStarted(EvocaError):
         super().__init__(f"an agent with id {agent.agent_id!r} is already running")
 
 
+class ClaimedElsewhere(EvocaError):
+    """Another process is running a turn of the conversation under the agent id.
+
+    Raised by a start, a `call` or `execute` whose store claims ids across
+    processes, as `evoca.postgres.PostgresStore` does. Nothing was saved and
+    nothing runs; `agent_id` is the id.
+    """
+
+    def __init__(self, agent_id: str) -> None:
+        self.agent_id = agent_id
+        super().__init__(f"another process is running a turn of this conversation ({agent_id!r})")
+
+
 class AgentClassMismatch(EvocaError):
     """The store holds a conversation of another agent class under the agent id.
 

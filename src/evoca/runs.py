@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import config as configuration
 from .agent import Agent, class_named, current_agent, lookup, start, valid_agent_id
-from .errors import AlreadyStarted, Cancelled, NotRecoverable, NotResumable
+from .errors import AlreadyStarted, Cancelled, ClaimedElsewhere, NotRecoverable, NotResumable
 from .rate_limiter import RateLimit
 from .store import Payload, Store
 
@@ -31,7 +30,9 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     running.
 
     Raises a `Cancelled` subclass when the turn ends without an answer:
-    `MaxIterationsReached`, `MaxRetriesReached` or `RateLimited`.
+    `MaxIterationsReached`, `MaxRetriesReached` or `RateLimited`; and
+    `ClaimedElsewhere` when another process is running a turn of the
+    conversation.
     """
     try:
         agent = await start(agent_class, **options)
@@ -40,7 +41,7 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
 
     try:
         result = await agent.call(task)
-    except Cancelled:
+    except (Cancelled, ClaimedElsewhere):
         await agent.stop()
         raise
     except BaseException:
@@ -116,7 +117,9 @@ async def resume(agent_id: str, **options: Any) -> Agent:
     `options` are those of `start`. Rate-limit rules and the vault are not
     stored, so pass `rate_limit` and `vault` again. Raises `NotResumable`
     when the store holds no conversation with an agent class under the id,
-    or names a class no module imported so far defines.
+    or names a class no module imported so far defines, and
+    `ClaimedElsewhere` while another process is running or recovering a
+    turn of it.
     """
     store = _store(options, "resume")
     payload = await store.get(valid_agent_id(agent_id))
@@ -140,32 +143,33 @@ async def recover(agent_id: str, **options: Any) -> None:
     agent's own model under way. The turn is not rate limited: it finishes
     work that was already allowed.
 
-    With a store that has a `claim` method, as `PostgresStore` does, the
-    turn runs under the claim, so processes recovering at once run it once.
+    The turn runs under the claim on the id that every turn takes, with a
+    store that claims ids across processes as `PostgresStore` does, so a
+    turn another live process is running, its own or a recovery of it, is
+    not run again. Cancelling `recover` interrupts the turn without making
+    it final: it stays `running` for a later recovery, and its claim is
+    released once the agent has stopped.
 
-    Raises `NotRecoverable` for anything else and when another process holds
-    the claim, `AlreadyStarted` when a running agent owns the id, and
-    whatever made the temporary agent fail.
+    Raises `NotRecoverable` for anything else and when another process is
+    running the turn, `AlreadyStarted` when a running agent owns the id,
+    and whatever made the temporary agent fail.
     """
     store = _store(options, "recover")
     agent_id = valid_agent_id(agent_id)
-    claim = getattr(store, "claim", None)
-    async with claim(agent_id) if claim else contextlib.nullcontext(True) as claimed:
-        if not claimed:
-            raise NotRecoverable(f"another process is recovering {agent_id!r}")
-        agent_class = _recoverable(await store.get(agent_id))
-        if agent_class is None:
-            raise NotRecoverable(
-                f"no interrupted turn of a root agent is stored under {agent_id!r}"
-            )
-        options = {
-            "rate_limit": RateLimit(rules=[]),
-            **options,
-            "agent_id": agent_id,
-            "store": store,
-        }
+    agent_class = _recoverable(await store.get(agent_id))
+    if agent_class is None:
+        raise NotRecoverable(f"no interrupted turn of a root agent is stored under {agent_id!r}")
+    options = {"rate_limit": RateLimit(rules=[]), **options, "agent_id": agent_id, "store": store}
+    try:
         agent = await start(agent_class, **options, _mode="recover")
+    except ClaimedElsewhere:
+        raise NotRecoverable(f"another process is running the turn of {agent_id!r}") from None
+    try:
         await agent.wait()
+    except asyncio.CancelledError:
+        if agent._task is not None:
+            agent._task.cancel()
+        raise
 
 
 async def recover_interrupted(
@@ -175,13 +179,17 @@ async def recover_interrupted(
 
     Reads the `scan_limit` most recent conversations of every store, recovers
     the ones `recover` accepts with at most `concurrency` under way at once,
-    and returns the ids it finished. A turn another process recovered first is
-    skipped, and a run that fails is logged and skipped. With a
-    `PostgresStore`, each recovery under way holds a connection of its pool,
-    so keep the pool larger than `concurrency`. Call it once, after the
-    stores are ready, and keep the task so it is not collected:
+    and returns the ids it finished. A turn a live process is running, its
+    own or a recovery of it, is skipped and logged at info level, so every
+    process of a rolling deploy may run this on boot. A run that fails is
+    logged and skipped. Call it after the stores are ready, and keep the
+    task so it is not collected:
 
         recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
+
+    A turn whose process dies after this ran stays `running` until the next
+    call, or until the next start of its id, which abandons it, so
+    run it again later too, on a timer for example.
     """
     found = [
         (store, payload.agent_id)
@@ -195,7 +203,8 @@ async def recover_interrupted(
         async with slots:
             try:
                 await recover(agent_id, store=store)
-            except NotRecoverable:
+            except NotRecoverable as error:
+                _logger.info("skipped recovering %r: %s", agent_id, error)
                 return None
             except Exception as error:
                 _logger.warning("could not recover %r: %r", agent_id, error)

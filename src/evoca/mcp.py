@@ -111,7 +111,14 @@ from . import agent as agents
 from . import config as configuration
 from . import prompt, telemetry
 from .agent import Agent
-from .errors import AgentClassMismatch, AlreadyStarted, EvalError, NotRunning, RateLimited
+from .errors import (
+    AgentClassMismatch,
+    AlreadyStarted,
+    ClaimedElsewhere,
+    EvalError,
+    NotRunning,
+    RateLimited,
+)
 from .tool import Tool
 from .tools.help import HELP
 
@@ -398,6 +405,11 @@ class MCPServer:
             ) from None
         except RateLimited as error:
             raise EvalError(_rate_limited(error)) from None
+        except ClaimedElsewhere:
+            raise EvalError(
+                "Another process is running a turn of this session's conversation, so its agent "
+                "could not start here; send the call again once that turn is over."
+            ) from None
 
     async def _anonymous_for(self, key: str, options: dict[str, Any]) -> Agent:
         """The session's anonymous agent, started once however many calls arrive first."""

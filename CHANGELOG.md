@@ -7,6 +7,7 @@ The first release: [Legion](https://github.com/software-mansion/legion)'s agents
 - **Agents** - `evoca.start` and `evoca.execute`, composed with `parallel` and `pipeline`; sub-agents through `AgentTool`, and a person in the loop through `HumanTool`
 - **MCP server** - `evoca.mcp.MCPServer` serves an agent to MCP hosts as `repl` and `help` tools, over stdio or Streamable HTTP; needs the `mcp` extra
 - **Persistence** - `InMemoryStore`, and `evoca.postgres.PostgresStore`, whose step checkpoints let `evoca.recover_interrupted` finish turns a crash cut short; needs the `postgres` extra
+- **Several processes** - with `PostgresStore`, every turn claims its conversation for its process with an advisory lock, so a turn that would overlap one in another process fails with `ClaimedElsewhere` instead of running twice, and `recover_interrupted` skips the turns live processes are running, so every process of a rolling deploy can run it on boot
 - **Rate limits** - started agents, running agents, tokens and evaluations per identity, in memory or across processes in Postgres
 - **Guards and structured output** - an `eval_guard` vets code before it runs, `LLMGuard` writes one from a policy in plain language, and `output_schema` holds an agent's answer to a JSON Schema
 - **Models** - `openai` and `ollama` built in on the OpenAI SDK, with the `openai` extra; any other through `evoca.llm.register`

@@ -23,7 +23,9 @@ from .errors import (
     AgentClassMismatch,
     AlreadyStarted,
     Cancelled,
+    ClaimedElsewhere,
     EvalError,
+    NotRecoverable,
     NotRunning,
     RateLimited,
     RateLimitExceeded,
@@ -38,6 +40,7 @@ _logger = logging.getLogger("evoca")
 _current: contextvars.ContextVar[Agent | None] = contextvars.ContextVar("evoca_agent", default=None)
 _agents: dict[str, Agent] = {}
 _classes: weakref.WeakValueDictionary[str, type[Agent]] = weakref.WeakValueDictionary()
+_background: set[asyncio.Task[Any]] = set()
 
 StartMode = Literal["normal", "resume", "recover"]
 
@@ -123,6 +126,7 @@ class Agent:
         self._vault: Mapping[str, Any] = {}
         self._mode: StartMode = "normal"
         self._cancelled = False
+        self._claims = 0
 
     @property
     def running(self) -> bool:
@@ -142,6 +146,9 @@ class Agent:
         the model finished without one. Raises a `Cancelled` subclass when the
         turn ends without an answer, and before sending anything when the
         agent's model cannot be reached at all: see `evoca.llm.resolve`.
+        Raises `ClaimedElsewhere`, with nothing appended or saved, when the
+        store claims ids across processes and another process is running a
+        turn of the conversation.
 
         A call waits its turn behind the requests before it. One whose caller
         gives up while it waits never runs; one already running finishes.
@@ -240,8 +247,11 @@ class Agent:
         vault.merge(self._vault)
         try:
             if finish:
-                with contextlib.suppress(Cancelled):
-                    await self._run_turn(executor_state)
+                try:
+                    with contextlib.suppress(Cancelled):
+                        await self._run_turn(executor_state)
+                finally:
+                    await self._release()
             if self._mode == "recover":
                 return
 
@@ -264,7 +274,7 @@ class Agent:
                     result = await asyncio.get_running_loop().create_task(
                         self._handle(request), context=request.context
                     )
-                except (Cancelled, EvalError) as error:
+                except (Cancelled, ClaimedElsewhere, EvalError) as error:
                     request.fail(error)
                 else:
                     request.succeed(result)
@@ -290,6 +300,11 @@ class Agent:
             self._owner.sub_agents.pop(self.agent_id, None)
         for sub_agent in list(self.sub_agents.values()):
             sub_agent.cancel()
+        # Claims still held belong to a start that failed or to a turn whose
+        # task was cancelled before its first step, neither of which released them.
+        while self._claims:
+            self._claims -= 1
+            _in_background(self._store_release())
 
         reason = self._failure or NotRunning(f"{self!r} stopped before it answered")
         if self._in_flight is not None:
@@ -315,13 +330,17 @@ class Agent:
         return await self._handle_message(request.payload)
 
     async def _handle_message(self, message: Any) -> Any:
-        await self._enforce(self.rate_limit.rules)
-        content = user_content(message, self.effective_config.max_message_length)
-        self._messages.append(Message("user", content))
-        # Saved before the turn runs, so views built on the store show the
-        # message without waiting for the answer.
-        await self._save(conversation_state=self._snapshot(), status="running")
-        return await self._run_turn(None)
+        await self._claim()
+        try:
+            await self._enforce(self.rate_limit.rules)
+            content = user_content(message, self.effective_config.max_message_length)
+            self._messages.append(Message("user", content))
+            # Saved before the turn runs, so views built on the store show the
+            # message without waiting for the answer.
+            await self._save(conversation_state=self._snapshot(), status="running")
+            return await self._run_turn(None)
+        finally:
+            await self._release()
 
     async def _run_turn(self, executor_state: ExecutorState | None) -> Any:
         conversation_scope = self.effective_config.binding_scope == "conversation"
@@ -492,6 +511,36 @@ class Agent:
             )
             raise RateLimited(error.violations) from None
 
+    async def _claim(self) -> None:
+        """Claims the agent's id for a turn or a start, when its store claims ids."""
+        claim = getattr(self.store, "claim", None)
+        if claim is None:
+            return
+        claiming = asyncio.ensure_future(claim(self.agent_id))
+        try:
+            claimed = await asyncio.shield(claiming)
+        except asyncio.CancelledError:
+            # The claim may still be granted after its caller gave up on it.
+            claiming.add_done_callback(self._release_unwanted)
+            raise
+        if not claimed:
+            raise ClaimedElsewhere(self.agent_id)
+        self._claims += 1
+
+    async def _release(self) -> None:
+        if self._claims:
+            self._claims -= 1
+            await asyncio.shield(self._store_release())
+
+    async def _store_release(self) -> None:
+        release = getattr(self.store, "release", None)
+        if release is not None:
+            await release(self.agent_id)
+
+    def _release_unwanted(self, claiming: asyncio.Future[Any]) -> None:
+        if not claiming.cancelled() and claiming.exception() is None and claiming.result():
+            _in_background(self._store_release())
+
     async def _save(self, **fields: Any) -> None:
         if self.store is not None:
             await self.store.save(Payload(agent_id=self.agent_id, **fields))
@@ -568,6 +617,12 @@ class _Request:
             self.reply.set_exception(error)
 
 
+def _in_background(coroutine: Any) -> None:
+    task = asyncio.get_running_loop().create_task(coroutine)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 def resolve_tools(agent_class: type[Agent]) -> tuple[Tool, ...]:
     """The tools an agent class lists, with the classes among them instantiated."""
     return tuple(tool() if isinstance(tool, type) else tool for tool in agent_class.tools)
@@ -641,7 +696,10 @@ async def start(
       conversation recovery is finishing waits for that turn; and to one
       agent class, so starting another class under an id the store holds a
       conversation for raises `AgentClassMismatch`. A start that does not
-      finish a turn left running, as `resume` does, abandons it.
+      finish a turn left running, as `resume` does, abandons it. With a
+      store that claims ids across processes, as `PostgresStore` does, a
+      start while another process runs a turn of the conversation raises
+      `ClaimedElsewhere` and leaves nothing running and nothing saved.
     - `rate_limit` - a `RateLimit` checked when the agent starts and before
       every turn; see `evoca.rate_limiter`. A denied start raises
       `RateLimited` and leaves nothing running and nothing saved.
@@ -689,6 +747,7 @@ async def start(
         _owner.sub_agents[agent_id] = agent
 
     try:
+        await agent._claim()
         stored = await store.get(agent_id) if store is not None else None
         requested = class_name(agent_class)
         if stored is not None and stored.agent_class not in (None, requested):
@@ -710,6 +769,8 @@ async def start(
         # on purpose was marked idle.
         running = stored is not None and stored.status == "running"
         finish = _mode != "normal" and running and state is not None and state.unfinished_turn
+        if _mode == "recover" and not finish:
+            raise NotRecoverable(f"no interrupted turn is stored under {agent_id!r}")
         executor_state = state.executor_state if finish and state is not None else None
         agent._messages = [Message("system", system_prompt), *(state.messages if state else ())]
         agent._usage = list((stored.usage if stored else None) or []) if track_usage else None
@@ -737,6 +798,9 @@ async def start(
             # it holds no running slot.
             **({"status": "idle", "conversation_state": agent._snapshot()} if left_behind else {}),
         )
+        # A turn to finish takes the claim over; it is released when that turn ends.
+        if not finish:
+            await agent._release()
     except BaseException:
         agent._close()
         raise

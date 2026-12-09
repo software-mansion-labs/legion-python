@@ -20,9 +20,15 @@ through a migration tool of your own, take them from `migration_sql`.
 
 Several processes may share the table, but each conversation is served by
 one process at a time: send every request for an `agent_id` to the same
-process, as Evoca keeps the running agent in memory. Recovery is the
-exception it handles itself: `PostgresStore.claim` makes sure that when
-every process recovers interrupted turns on boot, each turn runs in one.
+process, as Evoca keeps the running agent in memory. What it guards itself
+is the turn: each turn of the model claims its `agent_id` for its process
+while it runs, with a Postgres advisory lock (see `PostgresStore.claim`).
+A turn that would overlap one another process is running fails with
+`ClaimedElsewhere` instead of running twice, and recovery skips every turn
+a live process is running, so processes recovering on boot, as in a
+rolling deploy, run each interrupted turn once. The locks are held per
+session, so the pool must hand out real server sessions: pgbouncer in
+transaction mode does not.
 
 The table has a trigger that sends the row's `agent_id` on the channel named
 after the table on every insert or update, so a consumer can follow
@@ -35,9 +41,10 @@ import asyncio
 import contextlib
 import datetime
 import json
+import logging
 import re
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .errors import RateLimitExceeded
@@ -46,6 +53,8 @@ from .store import ConversationState, Payload, PersistenceFrequency
 
 if TYPE_CHECKING:
     import asyncpg
+
+_logger = logging.getLogger("evoca")
 
 DEFAULT_TABLE = "evoca_agents"
 CURRENT_VERSION = 1
@@ -145,6 +154,8 @@ class PostgresStore:
     when a turn starts and back to `'idle'` when it completes.
 
     Serve each conversation from one process at a time; see `evoca.postgres`.
+    The pool must hold at least two connections: one holds this process's
+    claims, the others save.
     """
 
     def __init__(
@@ -154,9 +165,18 @@ class PostgresStore:
         table: str = DEFAULT_TABLE,
         persistence_frequency: PersistenceFrequency = "turn",
     ) -> None:
+        if pool.get_max_size() < 2:
+            raise ValueError(
+                "a PostgresStore needs a pool of at least two connections: one holds the "
+                f"claims of running turns, the others save; got max_size={pool.get_max_size()}"
+            )
         self.pool = pool
         self.table = _identifier(table)
         self.persistence_frequency = persistence_frequency
+        self._claims: dict[str, int] = {}
+        self._claims_connection: Any = None
+        self._claims_listener: Any = None
+        self._claims_lock = asyncio.Lock()
 
     async def get(self, agent_id: str) -> Payload | None:
         if not _storable_id(agent_id):
@@ -173,31 +193,108 @@ class PostgresStore:
         )
         return [_payload(row) for row in rows]
 
-    @contextlib.asynccontextmanager
-    async def claim(self, agent_id: str) -> AsyncIterator[bool]:
-        """Claims `agent_id` for this process while the block runs, and yields
-        whether it got the claim: `False` while another process holds it.
+    async def claim(self, agent_id: str) -> bool:
+        """Claims `agent_id` for this process, and returns whether it got it:
+        `False` while another process holds it. `release` gives it up.
 
-        `evoca.recover` runs an interrupted turn only under a claim, so
-        processes recovering on boot at once run each turn once. The claim is
-        a Postgres advisory lock and holds one connection of the pool until
-        the block ends, or the process dies.
+        Evoca claims an id for every turn of the model, and while a start
+        decides what to do with the stored row; see `evoca.postgres`. A claim
+        is a session-level advisory lock on the table and the id. All of the
+        store's claims share one connection of the pool, taken with the first
+        and given back with the last, so they hold one connection whatever
+        the number of turns under way, and they end with the process that
+        holds them. An id claimed twice in this process stays claimed until
+        its second release. If the connection breaks, the claims are lost:
+        that is logged as a warning, and the next claim takes a fresh one.
         """
         if not _storable_id(agent_id):
-            yield True
-            return
-        async with self.pool.acquire() as connection:
-            key = f"{self.table}:{agent_id}"
-            claimed = await connection.fetchval(
-                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key
-            )
+            return True
+        async with self._claims_lock:
+            held = self._claims.get(agent_id, 0)
+            if held:
+                self._claims[agent_id] = held + 1
+                return True
+            connection = await self._connection_for_claims()
             try:
-                yield claimed
-            finally:
-                if claimed:
-                    await connection.execute(
-                        "SELECT pg_advisory_unlock(hashtextextended($1, 0))", key
-                    )
+                claimed = await connection.fetchval(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                    self._claim_key(agent_id),
+                )
+            except BaseException:
+                await self._drop_claims(connection)
+                raise
+            if claimed:
+                self._claims[agent_id] = 1
+            elif not self._claims:
+                await self._give_back_claims_connection()
+            return bool(claimed)
+
+    async def release(self, agent_id: str) -> None:
+        """Gives up one claim on `agent_id` that `claim` took; see there."""
+        async with self._claims_lock:
+            held = self._claims.get(agent_id, 0)
+            if held > 1:
+                self._claims[agent_id] = held - 1
+            if held != 1:
+                return
+            del self._claims[agent_id]
+            connection = self._claims_connection
+            try:
+                await connection.execute(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                    self._claim_key(agent_id),
+                )
+            except Exception:
+                await self._drop_claims(connection)
+                return
+            except BaseException:
+                await self._drop_claims(connection)
+                raise
+            if not self._claims:
+                await self._give_back_claims_connection()
+
+    def _claim_key(self, agent_id: str) -> str:
+        return f"{self.table}:{agent_id}"
+
+    async def _connection_for_claims(self) -> Any:
+        connection = self._claims_connection
+        if connection is not None:
+            return connection
+        connection = await self.pool.acquire()
+
+        def closed(_connection: Any) -> None:
+            if self._claims_connection is connection:
+                self._forget_claims()
+
+        connection.add_termination_listener(closed)
+        self._claims_connection, self._claims_listener = connection, closed
+        return connection
+
+    async def _give_back_claims_connection(self) -> None:
+        connection, self._claims_connection = self._claims_connection, None
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.remove_termination_listener(self._claims_listener)
+            await self.pool.release(connection)
+
+    async def _drop_claims(self, connection: Any) -> None:
+        if self._claims_connection is connection:
+            self._forget_claims()
+        with contextlib.suppress(Exception):
+            connection.remove_termination_listener(self._claims_listener)
+        with contextlib.suppress(Exception):
+            await self.pool.release(connection)
+
+    def _forget_claims(self) -> None:
+        if self._claims:
+            _logger.warning(
+                "this process lost its claims on %d agent ids in %s: the connection holding them "
+                "broke. Turns under way go on, but another process may now start them too",
+                len(self._claims),
+                self.table,
+            )
+        self._claims.clear()
+        self._claims_connection = None
 
     async def save(self, payload: Payload) -> None:
         if not isinstance(payload, Payload) or not _storable_id(payload.agent_id):

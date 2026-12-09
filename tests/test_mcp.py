@@ -32,6 +32,7 @@ from evoca import (
 from evoca.mcp import MCPServer, SessionContext
 from evoca.sandbox import PythonSandbox
 from tests.support import (
+    ClaimingStore,
     LocalTool,
     MathAgent,
     MathTool,
@@ -593,6 +594,14 @@ class TestNamedSessions:
         with pytest.raises(EvalError, match="holds a conversation of tests.support.VaultAgent"):
             await server.repl("secret", session())
         assert (await store.get("mcp:user:preset")).agent_class == "tests.support.VaultAgent"
+
+    async def test_an_agent_another_process_is_running_a_turn_of_is_an_error(self):
+        store = ClaimingStore()
+        store.elsewhere.add("mcp:user:busy")
+        server = math_server(session=lambda context: {"store": store, "agent_id": "mcp:user:busy"})
+        with pytest.raises(EvalError, match="Another process is running a turn"):
+            await server.repl("1", session())
+        assert store.writes == [] and evoca.lookup("mcp:user:busy") is None
 
     async def test_session_may_be_async(self):
         async def pick(context):

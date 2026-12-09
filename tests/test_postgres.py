@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import logging
 import os
 import pathlib
 import sys
@@ -24,7 +25,15 @@ import asyncpg
 import pytest
 
 import evoca
-from evoca import NotRecoverable, Policy, RateLimit, RateLimited, RateLimitExceeded, Rule
+from evoca import (
+    ClaimedElsewhere,
+    NotRecoverable,
+    Policy,
+    RateLimit,
+    RateLimited,
+    RateLimitExceeded,
+    Rule,
+)
 from evoca.messages import Message
 from evoca.postgres import (
     CURRENT_VERSION,
@@ -37,7 +46,7 @@ from evoca.postgres import (
 )
 from evoca.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply
-from tests.support import MathAgent
+from tests.support import MathAgent, wait_until
 
 pytestmark = pytest.mark.postgres
 
@@ -84,6 +93,50 @@ async def pool(database):
 @pytest.fixture
 def store(pool):
     return PostgresStore(pool)
+
+
+@pytest.fixture
+async def table(pool):
+    """A table of the test's own, so no other run's rows reach its recoveries."""
+    name = f"claims_{uuid.uuid4().hex[:12]}"
+    await migrate(pool, name)
+    yield name
+    await rollback(pool, name)
+
+
+@pytest.fixture
+def own_store(pool, table):
+    return PostgresStore(pool, table=table)
+
+
+@pytest.fixture
+async def other_store(database, table):
+    """The store of another process on the same table: its own pool, so its own claims."""
+    pool = await asyncpg.create_pool(database=database, min_size=1, max_size=2, **CONNECTION)
+    yield PostgresStore(pool, table=table)
+    await pool.close()
+
+
+@contextlib.contextmanager
+def another_process():
+    """Runs the block as another process on the same database would: with running agents of
+    its own, so only Postgres keeps the two apart."""
+    saved = evoca.agent._agents
+    evoca.agent._agents = {}
+    try:
+        yield
+    finally:
+        evoca.agent._agents = saved
+
+
+def interrupted_row(agent_id, agent_class=MathAgent):
+    return Payload(
+        agent_id=agent_id,
+        agent_class=evoca.agent.class_name(agent_class),
+        status="running",
+        usage=[],
+        conversation_state=ConversationState((Message("user", "charge it"),)),
+    )
 
 
 @pytest.fixture
@@ -344,31 +397,242 @@ class TestJsonCodec:
             await pool.close()
 
 
-class TestRecoveryAcrossProcesses:
-    async def test_a_turn_another_process_has_claimed_is_left_to_it(self, store, database, model):
+class TestClaims:
+    async def test_a_claim_is_held_against_other_processes_until_its_last_release(
+        self, own_store, other_store
+    ):
         agent_id = new_id()
-        await store.save(
-            Payload(
-                agent_id=agent_id,
-                agent_class=evoca.agent.class_name(MathAgent),
-                status="running",
-                conversation_state=ConversationState((Message("user", "charge it"),)),
-            )
-        )
-        other_process = await asyncpg.create_pool(
-            database=database, min_size=1, max_size=1, **CONNECTION
-        )
+        assert await own_store.claim(agent_id) and await own_store.claim(agent_id)
+        assert not await other_store.claim(agent_id)
+        await own_store.release(agent_id)
+        assert not await other_store.claim(agent_id)
+        await own_store.release(agent_id)
+        assert own_store._claims_connection is None
+        assert await other_store.claim(agent_id)
+        await other_store.release(agent_id)
+        await own_store.release(agent_id)
+        assert await own_store.claim("bad\x00id")
+
+    async def test_every_claim_shares_one_connection(self, own_store, pool):
+        agent_ids = [new_id() for _ in range(5)]
+        idle = pool.get_idle_size() + pool.get_max_size() - pool.get_size()
+        assert all(await asyncio.gather(*(own_store.claim(agent_id) for agent_id in agent_ids)))
+        assert pool.get_idle_size() + pool.get_max_size() - pool.get_size() == idle - 1
+        await asyncio.gather(*(own_store.release(agent_id) for agent_id in agent_ids))
+        assert pool.get_idle_size() + pool.get_max_size() - pool.get_size() == idle
+
+    async def test_a_pool_without_room_for_a_save_besides_the_claims_is_refused(self, database):
+        small = await asyncpg.create_pool(database=database, min_size=1, max_size=1, **CONNECTION)
         try:
-            async with PostgresStore(other_process).claim(agent_id) as claimed:
-                assert claimed
-                with pytest.raises(NotRecoverable, match="another process"):
-                    await evoca.recover(agent_id, store=store)
-                assert await evoca.recover_interrupted([store], scan_limit=1) == []
-            with pytest.raises(NotRecoverable, match="no interrupted turn"):
-                await evoca.recover("bad\x00id", store=store)
+            with pytest.raises(ValueError, match="at least two connections"):
+                PostgresStore(small)
         finally:
-            await other_process.close()
+            await small.close()
+
+    async def test_claims_lost_with_their_connection_are_logged_and_the_next_takes_a_fresh_one(
+        self, own_store, other_store, pool, caplog
+    ):
+        held, later = new_id(), new_id()
+        assert await own_store.claim(held)
+        backend = own_store._claims_connection.get_server_pid()
+        with caplog.at_level(logging.WARNING, logger="evoca"):
+            await pool.execute("SELECT pg_terminate_backend($1)", backend)
+            await wait_until(lambda: own_store._claims_connection is None)
+        assert "lost its claims on 1 agent ids" in caplog.text
+        assert await other_store.claim(held)
+        await own_store.release(held)
+        assert not await own_store.claim(held)
+        assert await own_store.claim(later)
+        await own_store.release(later)
+        await other_store.release(held)
+
+    async def test_a_turn_that_would_overlap_one_elsewhere_fails_and_saves_nothing(
+        self, own_store, other_store, model
+    ):
+        agent_id = new_id()
+        release = asyncio.Event()
+
+        async def answer(messages):
+            await release.wait()
+            return reply("charged")
+
+        model.answers_with(answer)
+        here = await evoca.start(MathAgent, store=own_store, agent_id=agent_id)
+        with another_process():
+            there = await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+        here.cast("charge it")
+        await wait_until(lambda: len(model.requests) == 1)
+        before = await own_store.get(agent_id)
+        with pytest.raises(ClaimedElsewhere, match="another process is running a turn"):
+            await there.call("charge it again")
+        with another_process(), pytest.raises(ClaimedElsewhere):
+            await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+        assert await own_store.get(agent_id) == before
+        assert there.running and [message.type for message in there.messages] == ["system"]
+        release.set()
+        await here.stop()
+        await there.stop()
+        assert len(model.requests) == 1
+
+
+class TestRecoveryAcrossProcesses:
+    async def test_a_turn_another_process_has_claimed_is_left_to_it(
+        self, own_store, other_store, model, caplog
+    ):
+        agent_id = new_id()
+        await own_store.save(interrupted_row(agent_id))
+        assert await other_store.claim(agent_id)
+        with pytest.raises(NotRecoverable, match="another process"):
+            await evoca.recover(agent_id, store=own_store)
+        with caplog.at_level(logging.INFO, logger="evoca"):
+            assert await evoca.recover_interrupted([own_store], scan_limit=1) == []
+        assert f"skipped recovering {agent_id!r}" in caplog.text
+        await other_store.release(agent_id)
+        with pytest.raises(NotRecoverable, match="no interrupted turn"):
+            await evoca.recover("bad\x00id", store=own_store)
         assert model.requests == []
+
+    async def test_recovery_skips_a_turn_a_live_process_is_running(
+        self, own_store, other_store, model
+    ):
+        agent_id = new_id()
+        release = asyncio.Event()
+
+        async def answer(messages):
+            await release.wait()
+            return reply("charged")
+
+        model.answers_with(answer)
+        with another_process():
+            live = await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+        live.cast("charge it")
+        await wait_until(lambda: len(model.requests) == 1)
+        assert (await own_store.get(agent_id)).status == "running"
+        assert await evoca.recover_interrupted([own_store], scan_limit=10) == []
+        release.set()
+        await live.stop()
+        assert len(model.requests) == 1
+        assert (await own_store.get(agent_id)).status == "idle"
+
+    async def test_resume_elsewhere_fails_while_recovery_runs(self, own_store, other_store, model):
+        agent_id = new_id()
+        await own_store.save(interrupted_row(agent_id))
+        release = asyncio.Event()
+
+        async def answer(messages):
+            await release.wait()
+            return reply("recovered")
+
+        model.answers_with(answer)
+        recovery = asyncio.create_task(evoca.recover(agent_id, store=own_store))
+        await wait_until(lambda: len(model.requests) == 1)
+        with another_process():
+            with pytest.raises(ClaimedElsewhere):
+                await evoca.resume(agent_id, store=other_store)
+            with pytest.raises(ClaimedElsewhere):
+                await evoca.execute(MathAgent, "status?", store=other_store, agent_id=agent_id)
+        release.set()
+        await recovery
+        assert len(model.requests) == 1
+        messages = (await own_store.get(agent_id)).conversation_state.messages
+        assert [message.type for message in messages] == ["user", "assistant"]
+
+    async def test_cancelling_recover_keeps_the_claim_until_its_turn_has_saved(
+        self, pool, table, other_store, model
+    ):
+        class GatedStore(PostgresStore):
+            gate: asyncio.Event | None = None
+
+            async def save(self, payload):
+                if self.gate is not None:
+                    await self.gate.wait()
+                await super().save(payload)
+
+        own_store = GatedStore(pool, table=table)
+        agent_id = new_id()
+        await own_store.save(interrupted_row(agent_id))
+
+        async def hang(messages):
+            await asyncio.sleep(30)
+
+        model.answers(continue_with("1", total_tokens=7), hang)
+        recovery = asyncio.create_task(evoca.recover(agent_id, store=own_store))
+        await wait_until(lambda: len(model.requests) == 2)
+        own_store.gate = asyncio.Event()
+        recovery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await recovery
+        await asyncio.sleep(0.05)
+        assert not await other_store.claim(agent_id)
+        own_store.gate.set()
+        await wait_until(lambda: not own_store._claims)
+        payload = await own_store.get(agent_id)
+        assert payload.status == "running" and payload.usage[0]["total_tokens"] == 7
+
+        model.answers(reply("recovered"))
+        with another_process():
+            await evoca.recover(agent_id, store=other_store)
+        assert (await own_store.get(agent_id)).status == "idle"
+
+    async def test_a_pool_of_two_recovers_more_turns_at_once_than_it_has_connections(
+        self, database, table, model
+    ):
+        small = await asyncpg.create_pool(database=database, min_size=1, max_size=2, **CONNECTION)
+        own_store = PostgresStore(small, table=table)
+        agent_ids = [new_id() for _ in range(3)]
+        for agent_id in agent_ids:
+            await own_store.save(interrupted_row(agent_id))
+        together = asyncio.Event()
+
+        async def answer(messages):
+            if len(model.requests) == 3:
+                together.set()
+            await asyncio.wait_for(together.wait(), 5)
+            return reply("recovered")
+
+        model.answers_with(answer)
+        try:
+            async with asyncio.timeout(10):
+                recovered = await evoca.recover_interrupted(
+                    [own_store], scan_limit=10, concurrency=3
+                )
+            assert sorted(recovered) == sorted(agent_ids)
+        finally:
+            await small.close()
+
+    async def test_a_handler_holding_a_connection_opens_a_chat_recovery_is_finishing(
+        self, database, table, model
+    ):
+        small = await asyncpg.create_pool(database=database, min_size=1, max_size=3, **CONNECTION)
+        own_store = PostgresStore(small, table=table)
+        agent_ids = [new_id() for _ in range(3)]
+        for agent_id in agent_ids:
+            await own_store.save(interrupted_row(agent_id))
+
+        async def answer(messages):
+            await asyncio.sleep(0.2)
+            return reply(f"answer to {messages[-1].content}")
+
+        model.answers_with(answer)
+
+        async def handler():
+            async with small.acquire() as connection, connection.transaction():
+                await connection.execute("SELECT 1")
+                agent = await evoca.start(MathAgent, store=own_store, agent_id=agent_ids[0])
+                answer = await agent.call("next question")
+                await agent.stop()
+                return answer
+
+        try:
+            async with asyncio.timeout(10):
+                recovery = asyncio.create_task(
+                    evoca.recover_interrupted([own_store], scan_limit=10, concurrency=3)
+                )
+                await wait_until(lambda: len(model.requests) == 3)
+                assert await handler() == "answer to next question"
+                assert sorted(await recovery) == sorted(agent_ids)
+        finally:
+            await small.close()
 
     async def test_two_workers_booting_at_once_run_an_interrupted_turn_once(self, pool):
         table = f"recovery_{uuid.uuid4().hex[:12]}"

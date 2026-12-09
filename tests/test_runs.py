@@ -22,7 +22,7 @@ from evoca import (
 from evoca.messages import Message
 from evoca.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply, run_code
-from tests.support import MathAgent, RecordingStore, wait_until
+from tests.support import ClaimingStore, MathAgent, RecordingStore, wait_until
 
 
 class TextAgent(Agent):
@@ -35,6 +35,10 @@ class RecoveryAgent(Agent):
 
 def last_user(messages):
     return next(message.content for message in reversed(messages) if message.type == "user")
+
+
+async def hang(messages):
+    await asyncio.sleep(30)
 
 
 def crash_process(agent):
@@ -368,6 +372,60 @@ class TestRecover:
 
         restarted = await evoca.start(MathAgent, store=store, agent_id="a")
         assert "(1, False)" in await restarted.eval("x, 'y' in locals()")
+
+
+class TestClaims:
+    async def test_a_resumed_turn_takes_over_the_claim_of_its_start(self, model):
+        store = ClaimingStore()
+        await store.save(interrupted("a", MathAgent))
+        gate = asyncio.Event()
+
+        async def answer(messages):
+            await gate.wait()
+            return reply("done")
+
+        model.answers(answer)
+        store.events.clear()
+        agent = await evoca.resume("a", store=store)
+        await wait_until(lambda: len(model.requests) == 1)
+        assert store.held == {"a": 1}
+        gate.set()
+        await wait_until(lambda: store.held == {})
+        assert store.events == ["claim", "save None", "save idle", "release"]
+        await agent.stop()
+
+    async def test_a_turn_whose_task_never_ran_releases_its_claim(self, model):
+        store = ClaimingStore()
+        await store.save(interrupted("a", MathAgent))
+        agent = await evoca.resume("a", store=store)
+        agent._task.cancel()
+        await agent.wait()
+        await wait_until(lambda: store.held == {})
+        assert (await store.get("a")).status == "running"
+        assert model.requests == []
+
+    async def test_recovery_skips_a_turn_claimed_elsewhere(self, model, caplog):
+        store = ClaimingStore()
+        await store.save(interrupted("a"))
+        store.elsewhere.add("a")
+        with pytest.raises(NotRecoverable, match="another process"):
+            await evoca.recover("a", store=store)
+        with caplog.at_level(logging.INFO, logger="evoca"):
+            assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        assert "skipped recovering 'a'" in caplog.text
+        assert model.requests == [] and evoca.agent._agents == {}
+
+    async def test_cancelling_recover_interrupts_its_turn_and_leaves_it_running(self, model):
+        store = ClaimingStore()
+        await store.save(interrupted("a"))
+        model.answers(hang)
+        recovery = asyncio.create_task(evoca.recover("a", store=store))
+        await wait_until(lambda: len(model.requests) == 1)
+        recovery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await recovery
+        await wait_until(lambda: evoca.agent._agents == {} and store.held == {})
+        assert (await store.get("a")).status == "running"
 
 
 class TestRecoverInterrupted:

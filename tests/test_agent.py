@@ -15,6 +15,7 @@ from evoca import (
     Agent,
     AgentClassMismatch,
     AlreadyStarted,
+    ClaimedElsewhere,
     EvalError,
     Image,
     NotRunning,
@@ -30,7 +31,7 @@ from evoca.agent import class_name
 from evoca.messages import Message
 from evoca.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply, run_code
-from tests.support import MathAgent, RecordingStore, VaultAgent, wait_until
+from tests.support import ClaimingStore, MathAgent, RecordingStore, VaultAgent, wait_until
 
 
 class GateTool(Tool):
@@ -744,6 +745,59 @@ class TestEval:
         assert "```\n1\n```" in await agent.eval("x")
         # The forgotten step still counts towards max_evals.
         assert [entry["message_index"] for entry in (await store.get("a")).usage] == [0, None, 2]
+
+
+class TestClaims:
+    async def test_a_turn_claims_before_its_message_is_saved_and_releases_after_its_last(
+        self, model
+    ):
+        model.answers(reply("Paris"))
+        store = ClaimingStore()
+        agent = await evoca.start(MathAgent, store=store, agent_id="a")
+        assert store.events == ["claim", "save None", "release"]
+        store.events.clear()
+        assert await agent.call("capital?") == "Paris"
+        assert store.events == ["claim", "save running", "save idle", "release"]
+        assert store.held == {}
+
+    async def test_a_turn_claimed_elsewhere_fails_and_appends_nothing(self, model):
+        store = ClaimingStore()
+        agent = await evoca.start(MathAgent, store=store, agent_id="a")
+        store.elsewhere.add("a")
+        writes = len(store.writes)
+        with pytest.raises(ClaimedElsewhere, match="another process is running a turn"):
+            await agent.call("hi")
+        assert agent.running and len(store.writes) == writes
+        assert [message.type for message in agent.messages] == ["system"]
+        assert model.requests == []
+        store.elsewhere.clear()
+        model.answers(reply("ok"))
+        assert await agent.call("hi") == "ok"
+
+    async def test_a_start_claimed_elsewhere_saves_nothing_and_leaves_nothing_running(self):
+        store = ClaimingStore()
+        store.elsewhere.add("a")
+        with pytest.raises(ClaimedElsewhere):
+            await evoca.start(MathAgent, store=store, agent_id="a")
+        assert store.writes == [] and evoca.agent._agents == {}
+
+    async def test_evaluations_do_not_claim(self):
+        store = ClaimingStore()
+        agent = await evoca.start(MathAgent, store=store, agent_id="a")
+        store.elsewhere.add("a")
+        assert "```\n2\n```" in await agent.eval("1 + 1")
+
+    async def test_a_start_whose_caller_gives_up_while_it_claims_leaves_no_claim(self):
+        store = ClaimingStore()
+        store.claim_gate = asyncio.Event()
+        starting = asyncio.create_task(evoca.start(MathAgent, store=store, agent_id="a"))
+        await asyncio.sleep(0.01)
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        store.claim_gate.set()
+        await wait_until(lambda: store.events == ["claim", "release"])
+        assert store.held == {} and evoca.agent._agents == {}
 
 
 class TestLifecycle:
