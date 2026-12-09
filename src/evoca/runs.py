@@ -34,10 +34,12 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     after `Agent.cancel`, whether the cancellation reaches the caller or the
     agent first, as at shutdown: neither `resume` nor recovery runs it again.
 
-    Raises a `Cancelled` subclass when the turn ends without an answer:
-    `MaxIterationsReached`, `MaxRetriesReached` or `RateLimited`; and
-    `ClaimedElsewhere` when another process is running a turn of the
-    conversation.
+    Raises what `Agent.call` raises: a `Cancelled` subclass when the turn
+    ends without an answer, `MaxIterationsReached`, `MaxRetriesReached` or
+    `RateLimited`; `ClaimedElsewhere` when another process is running a turn
+    of the conversation; and, before the agent starts, the `ValueError`,
+    `LookupError`, `ImportError` or SDK error, such as `openai.OpenAIError`,
+    of a model it cannot reach at all.
     """
     # A run always asks its model, so a model it cannot reach fails here,
     # before the start saves a row or takes a slot of a rate limit.

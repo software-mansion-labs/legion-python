@@ -83,8 +83,9 @@ class Agent:
       `eval_and_complete` as it is. A result that does not match another
       schema is a failed step, retried like failed code. The check covers
       `type`, `enum`, `const`, `properties`, `required`,
-      `additionalProperties`, `items`, `anyOf`, `oneOf` and `$ref`s into
-      `$defs`.
+      `additionalProperties`, `items`, `anyOf`, `oneOf`, checked as `anyOf`,
+      and `$ref`s into `$defs`. `patternProperties` is not checked: in a
+      schema that has it, keys outside `properties` pass.
     - `action_types` - the actions the model may answer with. Defaults to all
       four; `("return", "done")` makes an agent that never runs code, and
       that refuses `eval`, so it cannot be served over MCP.
@@ -161,11 +162,16 @@ class Agent:
         anything else is sent as its `repr`. Returns the result of the turn:
         text, or a value matching the agent's `output_schema`, or `None` when
         the model finished without one. Raises a `Cancelled` subclass when the
-        turn ends without an answer, and before sending anything when the
-        agent's model cannot be reached at all: see `evoca.llm.resolve`.
-        Raises `ClaimedElsewhere`, with nothing appended or saved, when the
-        store claims ids across processes and another process is running a
-        turn of the conversation.
+        turn ends without an answer: `MaxIterationsReached`,
+        `MaxRetriesReached` or `RateLimited`. Raises before sending anything
+        when the agent's model cannot be reached at all (see
+        `evoca.llm.resolve`): `ValueError` for a malformed model string,
+        `LookupError` for an unknown provider, `ImportError` when the
+        provider's SDK is not installed, and the SDK's own error, such as
+        `openai.OpenAIError` for missing credentials. Raises
+        `ClaimedElsewhere`, with nothing appended or saved, when the store
+        claims ids across processes and another process is running a turn of
+        the conversation.
 
         A call waits its turn behind the requests before it. One whose caller
         gives up while it waits never runs; one already running finishes.

@@ -206,12 +206,9 @@ async def run(
             cancelled.__cause__ = request_error
             return finished(cancelled=cancelled)
         text = truncate(evaluation.format_error(failure), config.max_message_length)
-        conversation.append(
-            Message(
-                "error",
-                f"Code execution failed:\n\n{text}\n\nPlease fix the error and try again.",
-            )
-        )
+        if not isinstance(failure, _Unmatched):
+            text = f"Code execution failed:\n\n{text}\n\nPlease fix the error and try again."
+        conversation.append(Message("error", text))
         retries += 1
         if checkpoint is not None:
             state = ExecutorState("awaiting_llm", iteration, retries)
@@ -286,7 +283,14 @@ def _unmatched(agent: Agent, result: Any) -> str | None:
     found = _schema.mismatch(result, agent_class.output_schema)
     if found is None:
         return None
-    return f"The result does not match the output schema: {found}. Finish with one that does."
+    return _Unmatched(
+        f"The result does not match the output schema: {found}. Finish with one that does."
+    )
+
+
+class _Unmatched(str):
+    """Why a result misses the output schema, worded for the model as it is:
+    the code that made it, if any, ran fine."""
 
 
 def _closed(schema: Any) -> Any:

@@ -355,8 +355,9 @@ class TestSchema:
         assert await evoca.execute(TriageAgent, "triage #7") == {"priority": "high"}
         told = model.requests[1]["messages"][-1]
         assert told.type == "error"
-        assert "does not match the output schema: the result should be object, got 2" in (
-            told.content
+        assert told.content == (
+            "The result does not match the output schema: the result should be object, got 2. "
+            "Finish with one that does."
         )
 
     async def test_a_code_result_that_never_matches_runs_out_of_retries(self, model):
@@ -372,6 +373,11 @@ class TestSchema:
         model.answers(reply({"priority": 3}), reply({"priority": "low"}))
         assert await evoca.execute(TriageAgent, "triage #7") == {"priority": "low"}
         assert len(model.requests) == 2
+        told = model.requests[1]["messages"][-1]
+        assert told.type == "error" and told.content.startswith(
+            "The result does not match the output schema: result['priority'] should be"
+        )
+        assert "Code execution failed" not in told.content
 
     async def test_a_plain_text_agent_returns_the_code_value_as_it_is(self, model):
         model.answers(run_code("[1, 2]"))
