@@ -603,6 +603,48 @@ class TestNamedSessions:
             await server.repl("1", session())
         assert store.writes == [] and evoca.lookup("mcp:user:busy") is None
 
+    async def test_an_agent_keeps_the_last_40_messages_and_its_usage_follows_them(self):
+        store = RecordingStore()
+        server = math_server(session=lambda context: {"store": store, "agent_id": "mcp:user:long"})
+        for index in range(25):
+            await server.repl(f"step = {index}", session())
+        state = (await store.get("mcp:user:long")).conversation_state
+        assert len(state.messages) == 40
+        assert '"step = 5"' in state.messages[0].content
+        usage = (await store.get("mcp:user:long")).usage
+        assert [entry["message_index"] for entry in usage] == [None] * 5 + list(range(0, 40, 2))
+        assert len(evoca.lookup("mcp:user:long").messages) == 41
+
+    async def test_variables_are_held_to_a_megabyte_unless_settings_say_otherwise(self):
+        roomy = type(
+            "RoomyAgent",
+            (MathAgent,),
+            {"__doc__": "Roomy.", "config": {"max_bindings_bytes": None}},
+        )
+        big = "x = 'a' * 2_000_000\nlen(x)"
+        with pytest.raises(EvalError, match="over the 1000000 byte limit"):
+            await math_server().repl(big, session("tight"))
+        assert "2000000" in await MCPServer(roomy, name="r", version="1").repl(big, session("a"))
+        lifted = math_server(session=lambda context: {"max_bindings_bytes": 5_000_000})
+        assert "2000000" in await lifted.repl(big, session("b"))
+        evoca.configure(max_bindings_bytes=5_000_000)
+        assert "2000000" in await math_server().repl(big, session("c"))
+
+    def test_http_sessions_are_capped_at_100_unless_told_otherwise(self, monkeypatch):
+        from mcp.server.lowlevel import Server
+
+        given = []
+        serve_http = Server.streamable_http_app
+
+        def recording(self, **options):
+            given.append(options.get("max_sessions"))
+            return serve_http(self, **options)
+
+        monkeypatch.setattr(Server, "streamable_http_app", recording)
+        math_server().streamable_http_app()
+        math_server().streamable_http_app(max_sessions=5)
+        assert given == [100, 5]
+
     async def test_session_may_be_async(self):
         async def pick(context):
             return {"vault": {"current_user": context.headers["x-user"]}}

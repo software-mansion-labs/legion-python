@@ -7,7 +7,7 @@ import zlib
 
 import pytest
 
-from evoca import Image, InMemoryStore, Text, _codec, store
+from evoca import Image, InMemoryStore, Text, _codec
 from evoca.messages import Message
 from evoca.store import ConversationState, ExecutorState, Payload, persistence_frequency
 
@@ -106,13 +106,18 @@ class TestConversationState:
         empty_message = ConversationState((Message("user", (), at=1),))
         assert ConversationState.loads(empty_message.dumps()) == empty_message
 
-    def test_a_state_that_decompresses_past_the_cap_is_refused(self, monkeypatch):
-        monkeypatch.setattr(store, "MAX_STATE_BYTES", 1_000)
-        bomb = zlib.compress(b" " * 100_000, 9)
-        with pytest.raises(ValueError, match="over 1000 bytes"):
-            ConversationState.loads(bomb)
-        with pytest.raises(ValueError, match="over 1000 bytes"):
-            ConversationState((Message("user", "x" * 2_000),)).dumps()
+    def test_a_conversation_of_any_size_round_trips(self):
+        photos = tuple(
+            Message("user", (Image(data=bytes([index]) * 20_000_000, media_type="image/png"),))
+            for index in range(4)
+        )
+        state = ConversationState(photos)
+        assert ConversationState.loads(state.dumps()) == state
+
+    def test_a_state_cut_short_is_refused(self):
+        blob = ConversationState((Message("user", "hi " * 1_000),)).dumps()
+        with pytest.raises(ValueError, match="cut short"):
+            ConversationState.loads(blob[: len(blob) // 2])
 
     @pytest.mark.parametrize(
         "message",

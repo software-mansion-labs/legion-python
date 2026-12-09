@@ -68,6 +68,11 @@ stdio there is one caller and one agent, whatever the revision.
   sandbox timeout the model can read. A call still waiting for a busy agent
   when it times out never runs; one already running finishes and is saved,
   so a retry runs the code a second time.
+- A session's agent keeps the last 40 messages of its conversation, and
+  1 MB of variables unless `max_bindings_bytes` is set for it, in the
+  agent's `config`, with `evoca.configure` or by `session`: the host's
+  model keeps its own history. Over HTTP, at most `max_sessions` sessions,
+  100 by default, are open at once; see `MCPServer.streamable_http_app`.
 - At most `max_concurrent_evaluations` calls, eight by default, evaluate at
   once across every session; each holds a worker process with up to the
   agent's `sandbox_max_memory`. The rest wait their turn, and the wait counts
@@ -127,7 +132,12 @@ _logger = logging.getLogger("evoca")
 DEFAULT_INSTRUCTIONS_BUDGET = 2048
 DEFAULT_IDLE_TIMEOUT = 30 * 60.0
 DEFAULT_MAX_CONCURRENT_EVALUATIONS = 8
+DEFAULT_MAX_SESSIONS = 100
 REQUEST_SLACK = 30.0
+# The host's model keeps its own history and writes every step, so a session's
+# agent keeps less than a chat agent does, unless its settings say otherwise.
+EVAL_HISTORY = 40
+MAX_BINDINGS_BYTES = 1_000_000
 
 _SESSION_HEADER = "mcp-session-id"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -255,6 +265,12 @@ class MCPServer:
 
         Run it with any ASGI server. When mounting it inside another
         application, run its lifespan too: the MCP session manager lives in it.
+
+        `max_sessions` defaults to 100 here, not to the SDK's 10,000, since
+        every session may hold an agent: up to about 40 x
+        `max_message_length` + `max_bindings_bytes` of memory, some 2.6 MB
+        with the defaults, so 100 sessions take some 260 MB. A request that
+        would open one more is answered 503 until one ends or expires.
         """
         if options.get("token_verifier") is None and not self._warned_open:
             self._warned_open = True
@@ -269,6 +285,7 @@ class MCPServer:
         options.setdefault(
             "transport_security", TransportSecuritySettings(enable_dns_rebinding_protection=False)
         )
+        options.setdefault("max_sessions", DEFAULT_MAX_SESSIONS)
         server = self.protocol_server(sessions=True)
         app = server.streamable_http_app(streamable_http_path=path, **options)
         app.add_middleware(_SessionEnd, server=self)
@@ -382,6 +399,9 @@ class MCPServer:
     ) -> tuple[Agent, bool]:
         """The agent a call runs in, and whether it lives for that call only."""
         options.setdefault("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+        configured = {**configuration.settings.config, **self.agent.config}
+        if "max_bindings_bytes" not in configured:
+            options.setdefault("max_bindings_bytes", MAX_BINDINGS_BYTES)
         agent_id = options.get("agent_id")
         # A request over HTTP that names no session has no later request to
         # share variables with, and must not share them with other callers.
@@ -438,7 +458,8 @@ class MCPServer:
         # From an empty context, so the agent holds nothing of the request that
         # happened to start it; every call brings its own.
         return await asyncio.get_running_loop().create_task(
-            agents.start(self.agent, **options), context=contextvars.Context()
+            agents.start(self.agent, **options, _eval_history=EVAL_HISTORY),
+            context=contextvars.Context(),
         )
 
     async def _list_tools(

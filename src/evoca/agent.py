@@ -143,6 +143,7 @@ class Agent:
         self._cancelled = False
         self._caller_owned = False
         self._claims = 0
+        self._eval_history: int | None = None
 
     @property
     def running(self) -> bool:
@@ -468,6 +469,11 @@ class Agent:
             Message("error" if failed else "eval_result", text),
         ]
         usage = None if self._usage is None else [*self._usage, entry]
+        if self._eval_history is not None:
+            dropped = max(0, len(messages) - 1 - self._eval_history)
+            if dropped:
+                messages = [messages[0], *messages[1 + dropped :]]
+                usage = None if usage is None else [_shifted(item, dropped) for item in usage]
 
         # Saved once, after it ran, and never as running: recovery would finish
         # a running row through the model's loop, which a conversation driven
@@ -665,6 +671,15 @@ class _Request:
             self.reply.set_exception(error)
 
 
+def _shifted(entry: dict[str, Any], dropped: int) -> dict[str, Any]:
+    """A usage entry once the oldest `dropped` stored messages are gone: it points
+    as far back, or at no message when its own went with them."""
+    index = entry.get("message_index")
+    if not isinstance(index, int):
+        return entry
+    return {**entry, "message_index": index - dropped if index >= dropped else None}
+
+
 def _in_background(coroutine: Any) -> None:
     task = asyncio.get_running_loop().create_task(coroutine)
     _background.add(task)
@@ -720,6 +735,7 @@ async def start(
     vault: Mapping[str, Any] | None = None,
     _mode: StartMode = "normal",
     _owner: Agent | None = None,
+    _eval_history: int | None = None,
     **config: Any,
 ) -> Agent:
     """Starts a long-lived agent that keeps its conversation across calls.
@@ -788,6 +804,7 @@ async def start(
             )
     agent = agent_class(_Start(agent_id, enclosing, store, resolved_limit, resolved_config))
     agent._mode = _mode
+    agent._eval_history = _eval_history
     _agents[agent_id] = agent
     if _owner is not None:
         # Checked and taken with no await between, so concurrent starts

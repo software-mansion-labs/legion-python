@@ -305,6 +305,22 @@ class TestStore:
         await store.save(Payload(new_id(), conversation_state=ConversationState()))
         assert threads and threading.main_thread() not in threads
 
+    async def test_a_read_decodes_the_conversation_off_the_event_loop(self, own_store, monkeypatch):
+        store = own_store
+        agent_id = new_id()
+        await store.save(Payload(agent_id, conversation_state=ConversationState()))
+        threads = []
+        decode = ConversationState.loads
+
+        def loads(data):
+            threads.append(threading.current_thread())
+            return decode(data)
+
+        monkeypatch.setattr(ConversationState, "loads", loads)
+        assert (await store.get(agent_id)).conversation_state == ConversationState()
+        assert (await store.list(1))[0].agent_id == agent_id
+        assert len(threads) == 2 and threading.main_thread() not in threads
+
     async def test_every_save_notifies_the_tables_channel(self, store, pool):
         async with listening(pool) as received:
             agent_id = new_id()

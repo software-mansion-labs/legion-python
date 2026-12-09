@@ -184,14 +184,14 @@ class PostgresStore:
         row = await self.pool.fetchrow(
             f"SELECT {', '.join(_COLUMNS)} FROM {self.table} WHERE agent_id = $1", agent_id
         )
-        return _payload(row) if row is not None else None
+        return await asyncio.to_thread(_payload, row) if row is not None else None
 
     async def list(self, limit: int) -> list[Payload]:
         rows = await self.pool.fetch(
             f"SELECT {', '.join(_COLUMNS)} FROM {self.table} ORDER BY updated_at DESC LIMIT $1",
             limit,
         )
-        return [_payload(row) for row in rows]
+        return await asyncio.to_thread(_payloads, rows)
 
     async def claim(self, agent_id: str) -> bool:
         """Claims `agent_id` for this process, and returns whether it got it:
@@ -501,6 +501,10 @@ def _payload(row: Any) -> Payload:
         usage=[json.loads(entry) for entry in row["usage"]],
         ratelimit_metadata=json.loads(metadata) if metadata is not None else None,
     )
+
+
+def _payloads(rows: Sequence[Any]) -> list[Payload]:
+    return [_payload(row) for row in rows]
 
 
 def _cast(kind: str) -> str:

@@ -30,8 +30,9 @@ A store is trusted: whoever can write its rows picks which of the agent
 classes defined in the process `resume` and recovery run, and the
 conversation they continue. Keep it where only the application writes. A
 row names a class, it never makes Evoca import one, and a conversation that
-inflates past `MAX_STATE_BYTES` or holds a message Evoca never writes is
-refused when it is read.
+holds a message Evoca never writes is refused when it is read. A
+conversation's size is not limited, as the store is trusted: one as large
+as the store keeps is saved and read back, up to 1 GB a row in Postgres.
 
 Usage is saved next to the conversation: one dict per model request, in
 order, holding what the provider reported plus `"at"` (milliseconds since the
@@ -57,10 +58,6 @@ from .messages import Image, Message, Text
 
 Status = Literal["idle", "running"]
 PersistenceFrequency = Literal["turn", "step"]
-
-MAX_STATE_BYTES = 64 * 1024 * 1024
-"""How large a conversation may be encoded, before compression. Far more than
-any model reads at once; past it a conversation is not saved or loaded."""
 
 _STORED_TYPES = ("user", "assistant", "eval_result", "error")
 _PHASES = ("awaiting_llm", "completing")
@@ -105,21 +102,21 @@ class ConversationState:
         return bool(self.messages) and self.messages[-1].type == "user"
 
     def dumps(self) -> bytes:
-        """A compact, self-contained encoding for stores that keep bytes."""
-        plain = _codec.dumps(_state_to_plain(self))
-        if len(plain) > MAX_STATE_BYTES:
-            raise ValueError(f"the conversation is over {MAX_STATE_BYTES} bytes and is not saved")
-        return zlib.compress(plain, 6)
+        """A compact, self-contained encoding for stores that keep bytes. CPU-bound
+        for a large conversation, so a store on the event loop runs it in a thread."""
+        return zlib.compress(_codec.dumps(_state_to_plain(self)), 6)
 
     @classmethod
     def loads(cls, data: bytes) -> ConversationState:
-        """Reads what `dumps` wrote. Raises `ValueError` for anything it would not write."""
+        """Reads what `dumps` wrote. Raises `ValueError` for anything it would not write.
+
+        Like `dumps`, it is CPU-bound for a large conversation, and its size is
+        not limited: the store is trusted.
+        """
         inflater = zlib.decompressobj()
-        plain = inflater.decompress(data, MAX_STATE_BYTES)
-        if inflater.unconsumed_tail or not inflater.eof:
-            raise ValueError(
-                f"the stored conversation is over {MAX_STATE_BYTES} bytes or cut short"
-            )
+        plain = inflater.decompress(data)
+        if not inflater.eof:
+            raise ValueError("the stored conversation is cut short")
         return _state_from_plain(_codec.loads(plain))
 
 
