@@ -1155,6 +1155,42 @@ class TestAbandonedTurns:
         assert await evoca.recover_interrupted([store], scan_limit=10) == []
         assert len(model.requests) == 1
 
+    async def test_a_save_under_way_outlasts_repeated_cancels_and_a_shutdown(self, model):
+        def closing(payload):
+            state = payload.conversation_state
+            return payload.status == "idle" and state is not None and bool(state.messages)
+
+        store = SlowSaveStore(closing)
+        model.answers(reply("refunded"), reply("refunded again"))
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        agent.cast("refund every order")
+        await store.slowed.wait()
+        agent.cancel()
+        agent.cancel()
+        await asyncio.sleep(0.05)
+        assert agent.running
+        store.release.set()
+        await agent._stopped.wait()
+        assert (await store.get("chat")).status == "idle"
+
+        store.slowed.clear()
+        store.release.clear()
+        agent = await evoca.start(MathAgent, store=store, agent_id="chat")
+        agent.cast("refund every order again")
+        await store.slowed.wait()
+        # As asyncio.run does at its end: every task at once, the save's own too.
+        for task in asyncio.all_tasks():
+            if task is not asyncio.current_task():
+                task.cancel()
+        await agent._stopped.wait()
+        payload = await store.get("chat")
+        assert payload.status == "idle"
+        assert payload.conversation_state.messages[-1].content == json.dumps(
+            {"action": "return", "code": "", "result": "refunded again"}
+        )
+        assert await evoca.recover_interrupted([store], scan_limit=10) == []
+        assert len(model.requests) == 2
+
     async def test_a_normal_start_over_an_interrupted_turn_leaves_it_behind(self, model):
         store = evoca.InMemoryStore()
         limit = RateLimit(

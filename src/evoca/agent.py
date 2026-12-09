@@ -12,7 +12,7 @@ import secrets
 import time
 import warnings
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol, Self
 
@@ -238,7 +238,8 @@ class Agent:
         running for them to finish, unless its caller owns it: an agent
         `execute` started, or one used as an `async with` block, ends its turn
         this way however it is cancelled, whichever of its caller and itself
-        the cancellation reaches first.
+        the cancellation reaches first. A save under way when the cancellation
+        lands is finished first, so the agent stops once the store agrees.
         """
         self._cancelled = True
         if self._task is not None:
@@ -434,8 +435,8 @@ class Agent:
         self._messages = turn.messages
         self._bindings = turn.bindings if conversation_scope else base
         self._usage = self._with_usage(turn.usage)
-        await _through_cancellation(
-            self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+        await self._save_through_cancellation(
+            conversation_state=self._snapshot(), status="idle", usage=self._usage
         )
 
         if turn.cancelled is not None:
@@ -608,6 +609,32 @@ class Agent:
         if self.store is not None:
             await self.store.save(Payload(agent_id=self.agent_id, **fields))
 
+    async def _save_through_cancellation(self, **fields: Any) -> None:
+        """Saves `fields` to the end through any cancellation, then raises the
+        first: a save cut off half-way leaves the store not knowing whether it
+        happened, and the agent stops and gives back its claim only after it.
+        A save is an upsert, so one that a shutdown cancels too is made again."""
+
+        async def saved() -> None:
+            try:
+                await self._save(**fields)
+            except asyncio.CancelledError:
+                await self._save(**fields)
+                raise
+
+        saving = asyncio.ensure_future(saved())
+        cancellation: asyncio.CancelledError | None = None
+        while not saving.done():
+            try:
+                await asyncio.shield(saving)
+            except asyncio.CancelledError as error:
+                if saving.done():
+                    raise
+                cancellation = cancellation or error
+        saving.result()
+        if cancellation is not None:
+            raise cancellation
+
     def _final(self, error: BaseException) -> bool:
         """Whether `error` ends the turn under way for good: any error once the
         agent was cancelled, and a cancellation of an agent its caller owns.
@@ -625,8 +652,8 @@ class Agent:
         self._bindings = bindings
         self._usage = self._with_usage(progress.usage)
         try:
-            await _through_cancellation(
-                self._save(conversation_state=self._snapshot(), status="idle", usage=self._usage)
+            await self._save_through_cancellation(
+                conversation_state=self._snapshot(), status="idle", usage=self._usage
             )
         except Exception:
             _logger.exception("%r could not save the turn it cancelled", self)
@@ -644,7 +671,7 @@ class Agent:
         if not fields:
             return
         try:
-            await _through_cancellation(self._save(**fields))
+            await self._save_through_cancellation(**fields)
         except Exception:
             _logger.exception("%r could not save what its unfinished turn spent", self)
 
@@ -722,21 +749,6 @@ def _shifted(entry: dict[str, Any], dropped: int) -> dict[str, Any]:
     if not isinstance(index, int):
         return entry
     return {**entry, "message_index": index - dropped if index >= dropped else None}
-
-
-async def _through_cancellation(save: Awaitable[None]) -> None:
-    """Awaits `save` to its end through one cancellation of the caller, then
-    raises that cancellation: a save cut off half-way leaves the store not
-    knowing whether it happened, and the turn's claim is released only after.
-    A second cancellation goes through at once and leaves the save running."""
-    saving = asyncio.ensure_future(save)
-    try:
-        await asyncio.shield(saving)
-    except asyncio.CancelledError:
-        if saving.done():
-            raise
-        await asyncio.shield(saving)
-        raise
 
 
 def _in_background(coroutine: Any) -> None:
