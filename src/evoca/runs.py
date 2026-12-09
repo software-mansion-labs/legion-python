@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import config as configuration
+from . import llm
 from .agent import Agent, class_named, current_agent, lookup, start, valid_agent_id
 from .errors import AlreadyStarted, Cancelled, ClaimedElsewhere, NotRecoverable, NotResumable
 from .rate_limiter import RateLimit
@@ -38,6 +39,10 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     `ClaimedElsewhere` when another process is running a turn of the
     conversation.
     """
+    # A run always asks its model, so a model it cannot reach fails here,
+    # before the start saves a row or takes a slot of a rate limit.
+    overrides = {"model": options["model"]} if "model" in options else {}
+    llm.resolve(configuration.resolve(agent_class.config, overrides).model)
     try:
         agent = await start(agent_class, **options)
     except AlreadyStarted as error:

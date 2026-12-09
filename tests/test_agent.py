@@ -276,6 +276,23 @@ class TestConfigValidation:
             agent = await evoca.start(MathAgent, **options)
             await agent.stop()
 
+    async def test_a_run_whose_model_is_unreachable_leaves_nothing_behind(self):
+        store = evoca.InMemoryStore()
+        policy = Policy(window_seconds=60, max_agents=2)
+        limit = RateLimit(
+            limiter=evoca.InMemoryRateLimiter(store), rules=[Rule({"user": "u"}, policy)]
+        )
+        for _ in range(3):
+            with pytest.raises(LookupError, match="no model provider named 'opneai'"):
+                await evoca.execute(
+                    MathAgent, "hi", model="opneai:x", store=store, rate_limit=limit
+                )
+        assert await store.list(10) == []
+        evoca.configure(model="nowhere:x")
+        with pytest.raises(LookupError, match="'nowhere'"):
+            await evoca.execute(MathAgent, "hi", store=store, rate_limit=limit)
+        assert await store.list(10) == []
+
     async def test_unknown_config_keys_are_refused(self):
         with pytest.raises(TypeError, match="unknown config keys: bogus"):
             await evoca.start(MathAgent, bogus=True)
