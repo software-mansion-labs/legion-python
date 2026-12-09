@@ -12,7 +12,7 @@ import secrets
 import time
 import warnings
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol, Self
 
@@ -201,7 +201,9 @@ class Agent:
         Returns the formatted result. Raises `EvalError`, whose message is the
         text the code's author should read, when the code was refused or
         failed, or when the step could not be saved after it ran; and
-        `RateLimited` when a rate limit denied the call before it ran.
+        `RateLimited` when a rate limit denied the call before it ran. The
+        sub-agents code starts are stopped when it fails or its step cannot be
+        saved, as their ids went with its variables.
 
         - `vault` - values put in the vault for this call only
         - `require_agent` - refuses the call unless the agent is of this class
@@ -418,11 +420,7 @@ class Agent:
             raise
 
         if not conversation_scope:
-            # The ids of the sub-agents the turn started go with its variables,
-            # and so do the sub-agents.
-            for agent_id, sub_agent in list(self.sub_agents.items()):
-                if agent_id not in sub_agents_before:
-                    sub_agent.cancel()
+            self._stop_sub_agents_since(sub_agents_before)
 
         self._messages = turn.messages
         self._bindings = turn.bindings if conversation_scope else base
@@ -451,6 +449,7 @@ class Agent:
 
             action = {"action": "eval_and_continue", "code": code}
             failed = False
+            sub_agents_before = set(self.sub_agents)
             with vault.scope(options.vault):
                 try:
                     result = await evaluation.run(
@@ -501,6 +500,7 @@ class Agent:
                 await self._save(status="idle")
             if self._usage is not None:
                 self._usage.append({**entry, "message_index": None})
+            self._stop_sub_agents_since(sub_agents_before)
             raise EvalError(
                 "The code ran, but the step could not be saved. Its effects stand; "
                 "its variables were discarded and do not exist."
@@ -510,6 +510,13 @@ class Agent:
         if failed:
             raise EvalError(text)
         return text
+
+    def _stop_sub_agents_since(self, before: Set[str]) -> None:
+        """Stops the sub-agents whose ids are not in `before`: those started by
+        code whose variables, which held their ids, were discarded."""
+        for agent_id, sub_agent in list(self.sub_agents.items()):
+            if agent_id not in before:
+                sub_agent.cancel()
 
     def _refuse_eval(self, code: str, options: _EvalOptions) -> None:
         agent_class = type(self)

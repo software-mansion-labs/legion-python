@@ -61,10 +61,12 @@ async def run(
 
     Raises `EvalError` when the guard refuses the code, the evaluation fails,
     or the variables it leaves behind would exceed `max_bindings_bytes`; the
-    bindings given stand in that case, as after any error.
+    bindings given stand in that case, as after any error, and the sub-agents
+    the code started are stopped, since their ids went with its variables.
     """
     tools = tools_of(agent, excluded)
     references = [reference for tool in tools for reference in tool.references()]
+    sub_agents_before = set(agent.sub_agents)
     token = _scope.set(Scope(tools, action))
 
     outcome: Evaluation | EvalError
@@ -82,6 +84,7 @@ async def run(
         _scope.reset(token)
 
     if isinstance(outcome, EvalError):
+        agent._stop_sub_agents_since(sub_agents_before)
         raise outcome
     return outcome
 

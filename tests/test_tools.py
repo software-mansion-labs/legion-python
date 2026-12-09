@@ -22,7 +22,7 @@ from evoca import (
 )
 from evoca.tool import functions
 from evoca.tools.help import HELP, Help
-from tests.conftest import reply, run_code
+from tests.conftest import continue_with, reply, run_code
 from tests.support import (
     BareTool,
     MathAgent,
@@ -374,8 +374,6 @@ class TestAgentTool:
             await agent.eval('await AgentTool.call(OtherAgent, "hi")')
 
     async def test_a_cancelled_sub_agent_raises_in_the_code_and_can_be_caught(self, model):
-        from tests.conftest import continue_with
-
         model.answers_with(lambda messages: continue_with("1"))
         agent = await evoca.start(OwnerAgent)
         with pytest.raises(EvalError, match="RuntimeError: MaxIterationsReached"):
@@ -515,13 +513,46 @@ class TestAgentTool:
         await asyncio.wait_for(child.wait(), 1)
         assert owner.sub_agents == {}
 
-    async def test_a_sub_agent_outlives_an_eval_stopped_at_the_timeout(self, model):
+    async def test_a_sub_agent_stops_with_an_eval_stopped_at_the_timeout(self, model):
         owner = await evoca.start(OwnerAgent, sandbox_timeout=0.3)
         with pytest.raises(EvalError, match="timed out"):
             await owner.eval("child = await AgentTool.start(ChildAgent)\nwhile True:\n    pass")
-        [child] = running(owner)
-        await asyncio.sleep(0.1)
-        assert child.running
+        await wait_until(lambda: owner.sub_agents == {})
+
+    async def test_the_sub_agents_of_failed_code_stop_and_free_their_slots(self, model):
+        owner = await evoca.start(ConversationOwnerAgent, max_sub_agents=1)
+        with pytest.raises(EvalError, match="ZeroDivisionError"):
+            await owner.eval("lost = await AgentTool.start(ChildAgent)\n1 / 0")
+        await wait_until(lambda: owner.sub_agents == {})
+        await owner.eval("kept = await AgentTool.start(ChildAgent)")
+        assert len(running(owner)) == 1
+
+    async def test_the_sub_agents_of_code_whose_step_is_not_saved_stop(self, model):
+        store = RecordingStore()
+        owner = await evoca.start(ConversationOwnerAgent, store=store, agent_id="owner")
+        save = store.save
+
+        async def save_all_but_the_step(payload):
+            if payload.agent_id == "owner" and payload.conversation_state is not None:
+                raise OSError("the store is down")
+            await save(payload)
+
+        store.save = save_all_but_the_step
+        with pytest.raises(EvalError, match="could not be saved"):
+            await owner.eval("lost = await AgentTool.start(ChildAgent)")
+        await wait_until(lambda: owner.sub_agents == {})
+
+    async def test_a_turn_stops_the_sub_agents_of_its_failed_code_and_keeps_the_rest(self, model):
+        model.answers(
+            continue_with("kept = await AgentTool.start(ChildAgent)"),
+            continue_with("lost = await AgentTool.start(ChildAgent)\n1 / 0"),
+            reply("done"),
+        )
+        owner = await evoca.start(ConversationOwnerAgent)
+        assert await owner.call("start two") == "done"
+        await wait_until(lambda: len(owner.sub_agents) == 1)
+        [kept_id] = owner.sub_agents
+        assert kept_id in await owner.eval("kept")
 
     async def test_a_one_off_sub_agent_dies_with_an_eval_stopped_at_the_timeout(self, model):
         async def never(messages):
