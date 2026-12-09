@@ -75,8 +75,20 @@ stdio there is one caller and one agent, whatever the revision.
   100 by default, are open at once; see `MCPServer.streamable_http_app`.
 - At most `max_concurrent_evaluations` calls, eight by default, evaluate at
   once across every session; each holds a worker process with up to the
-  agent's `sandbox_max_memory`. The rest wait their turn, and the wait counts
-  towards `request_timeout`.
+  agent's `sandbox_max_memory`. A call takes its slot when its code starts,
+  not while it waits for a busy agent, and keeps it until the code ends,
+  even past `request_timeout`. The rest wait their turn, and the wait
+  counts towards `request_timeout`; a call that times out before its code
+  started is told the code did not run.
+- One principal evaluates at most `max_evaluations_per_principal` calls at
+  once, half the slots and at least one by default, so one caller cannot
+  hold every slot while others wait out their timeout; its calls past that
+  wait for one of its own to end. The principal is the caller the
+  `token_verifier` vouched for: the token's client id, issuer (its `iss`
+  claim) and subject together, as the MCP SDK's `principal_components`
+  reads them, so one user through two clients counts as two. Without a
+  token, as over stdio or HTTP without a `token_verifier`, there is no
+  principal and no cap of this kind.
 - Hosts read only so much of the instructions and of a tool description;
   Claude Code cuts both at 2,048 characters. The server logs a warning when
   either is longer than `instructions_budget`.
@@ -95,14 +107,14 @@ import contextvars
 import inspect
 import logging
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import mcp.types as types
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.provider import AccessToken, principal_components
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -174,6 +186,8 @@ class MCPServer:
     - `request_timeout` - seconds one `repl` call may take. Required when the
       agent has no `sandbox_timeout` to derive it from
     - `max_concurrent_evaluations` - `repl` calls that may evaluate at once
+    - `max_evaluations_per_principal` - how many of those one principal may
+      hold; half of them, and at least one, unless given. See "Limits"
     """
 
     def __init__(
@@ -187,15 +201,19 @@ class MCPServer:
         instructions_budget: int | None = DEFAULT_INSTRUCTIONS_BUDGET,
         request_timeout: float | None = None,
         max_concurrent_evaluations: int = DEFAULT_MAX_CONCURRENT_EVALUATIONS,
+        max_evaluations_per_principal: int | None = None,
     ) -> None:
-        if (
-            not isinstance(max_concurrent_evaluations, int)
-            or isinstance(max_concurrent_evaluations, bool)
-            or max_concurrent_evaluations < 1
-        ):
+        if not _positive(max_concurrent_evaluations):
             raise ValueError(
                 "expected max_concurrent_evaluations to be a positive integer, "
                 f"got: {max_concurrent_evaluations!r}"
+            )
+        if max_evaluations_per_principal is None:
+            max_evaluations_per_principal = max(1, max_concurrent_evaluations // 2)
+        elif not _positive(max_evaluations_per_principal):
+            raise ValueError(
+                "expected max_evaluations_per_principal to be a positive integer, "
+                f"got: {max_evaluations_per_principal!r}"
             )
         self.agent = agent
         self.name = name
@@ -208,7 +226,7 @@ class MCPServer:
         )
         self._anonymous: dict[str, Agent] = {}
         self._starting: dict[str, asyncio.Future[Agent]] = {}
-        self._evaluations = asyncio.Semaphore(max_concurrent_evaluations)
+        self._slots = _EvaluationSlots(max_concurrent_evaluations, max_evaluations_per_principal)
         self._warned_open = False
 
         if request_timeout is None:
@@ -320,28 +338,37 @@ class MCPServer:
 
         failure: EvalError | None = None
         text = ""
+        slot = _Slot(self._slots, _principal(context.access_token))
         with telemetry.span("evoca.mcp.call", metadata) as stop:
             try:
-                async with asyncio.timeout(self.request_timeout), self._evaluations:
+                async with asyncio.timeout(self.request_timeout):
                     text = await agent.eval(
                         code,
                         vault=vault,
                         require_agent=self.agent,
                         exclude_tools=lambda tool: not tool.mcp,
+                        _slot=slot,
                     )
             except EvalError as error:
                 failure = error
             except TimeoutError:
-                failure = EvalError(
-                    f"The call timed out after {self.request_timeout * 1000:g} ms. It may "
-                    "still finish and its step be saved, so check the variables before "
-                    "running it again."
-                )
+                timed_out = f"The call timed out after {self.request_timeout * 1000:g} ms"
+                if slot.give_up():
+                    failure = EvalError(
+                        f"{timed_out}. It may still finish and its step be saved, so check "
+                        "the variables before running it again."
+                    )
+                else:
+                    failure = EvalError(
+                        f"{timed_out} while it waited for its turn, and its code did not "
+                        "run; send it again."
+                    )
             except RateLimited as error:
                 failure = EvalError(_rate_limited(error))
             except NotRunning:
                 failure = EvalError("The session's agent stopped; send the call again.")
             finally:
+                slot.give_up()
                 if ephemeral:
                     agent.cancel()
             stop["success"] = failure is None
@@ -562,6 +589,98 @@ class _OriginCheck:
 
     def _allowed(self, origin: str) -> bool:
         return urlsplit(origin).hostname in _LOCAL_HOSTS or origin in self.allowed_origins
+
+
+class _EvaluationSlots:
+    """A server's evaluation slots: `total` at once, of which one principal
+    holds at most `per_principal`. A call that may not take one now waits, in
+    the order the calls came, until it may."""
+
+    def __init__(self, total: int, per_principal: int) -> None:
+        self._total = total
+        self._per_principal = per_principal
+        self._taken = 0
+        self._taken_by: dict[Hashable, int] = {}
+        self.waiting: list[_Slot] = []
+
+    def free(self, principal: Hashable | None) -> bool:
+        if self._taken >= self._total:
+            return False
+        return principal is None or self._taken_by.get(principal, 0) < self._per_principal
+
+    def grant(self, principal: Hashable | None) -> None:
+        self._taken += 1
+        if principal is not None:
+            self._taken_by[principal] = self._taken_by.get(principal, 0) + 1
+
+    def give_back(self, principal: Hashable | None) -> None:
+        self._taken -= 1
+        if principal is not None:
+            left = self._taken_by.pop(principal) - 1
+            if left:
+                self._taken_by[principal] = left
+        for slot in list(self.waiting):
+            if self.free(slot.principal):
+                self.waiting.remove(slot)
+                self.grant(slot.principal)
+                slot.granted.set_result(True)
+
+
+class _Slot:
+    """One `repl` call's claim on an evaluation slot. The agent takes it just
+    before the call's code runs and gives it back once the code has run."""
+
+    def __init__(self, slots: _EvaluationSlots, principal: Hashable | None) -> None:
+        self.principal = principal
+        self.granted: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._slots = slots
+        self._started = False
+        self._given_up = False
+
+    async def take(self) -> bool:
+        if self._given_up:
+            return False
+        slots = self._slots
+        if slots.free(self.principal):
+            slots.grant(self.principal)
+        else:
+            slots.waiting.append(self)
+            try:
+                if not await self.granted:
+                    return False
+            except asyncio.CancelledError:
+                if self in slots.waiting:
+                    slots.waiting.remove(self)
+                elif self.granted.done() and not self.granted.cancelled() and self.granted.result():
+                    slots.give_back(self.principal)
+                raise
+        # Granted while the agent's task had yet to resume, and given up since.
+        if self._given_up:
+            slots.give_back(self.principal)
+            return False
+        self._started = True
+        return True
+
+    def give_back(self) -> None:
+        self._slots.give_back(self.principal)
+
+    def give_up(self) -> bool:
+        """Gives up on the call, so its code does not start if it has not, and
+        returns whether it had."""
+        self._given_up = True
+        if not self.granted.done():
+            if self in self._slots.waiting:
+                self._slots.waiting.remove(self)
+            self.granted.set_result(False)
+        return self._started
+
+
+def _principal(token: AccessToken | None) -> Hashable | None:
+    return None if token is None else principal_components(token)
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
 class _SessionEnd:

@@ -14,7 +14,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Protocol, Self
 
 from . import config as configuration
 from . import evaluation, executor, llm, prompt, rate_limiter, telemetry, vault
@@ -186,6 +186,7 @@ class Agent:
         vault: Mapping[str, Any] | None = None,
         require_agent: type[Agent] | None = None,
         exclude_tools: Sequence[type[Tool]] | Callable[[Tool], bool] = (),
+        _slot: _EvaluationSlot | None = None,
     ) -> str:
         """Runs `code` in the agent's sandbox and returns what its model would read.
 
@@ -209,7 +210,7 @@ class Agent:
         """
         if not isinstance(code, str):
             raise TypeError(f"expected code to be a string, got: {code!r}")
-        options = _EvalOptions(dict(vault or {}), require_agent, exclude_tools)
+        options = _EvalOptions(dict(vault or {}), require_agent, exclude_tools, _slot)
         return await self._submit("eval", code, options, wait=True)
 
     async def stop(self) -> None:
@@ -436,31 +437,38 @@ class Agent:
         config = self.effective_config
         agent_class = type(self)
         self._refuse_eval(code, options)
-        await self._enforce(self.rate_limit.rules)
+        slot = options.slot
+        if slot is not None and not await slot.take():
+            raise EvalError("The call was given up before its code ran.")
+        try:
+            await self._enforce(self.rate_limit.rules)
 
-        if callable(options.exclude_tools):
-            excluded = [tool for tool in self.resolved_tools if options.exclude_tools(tool)]
-        else:
-            classes = tuple(options.exclude_tools)
-            excluded = [tool for tool in self.resolved_tools if isinstance(tool, classes)]
-
-        action = {"action": "eval_and_continue", "code": code}
-        failed = False
-        with vault.scope(options.vault):
-            try:
-                result = await evaluation.run(
-                    self, code, self._bindings, action="eval_and_continue", excluded=excluded
-                )
-            except EvalError as error:
-                failed = True
-                bindings = self._bindings
-                text = truncate(evaluation.format_error(error), config.max_message_length)
-            except BaseException:
-                await self._save_cut_short([{"at": now(), "evals": 1}], idle=True)
-                raise
+            if callable(options.exclude_tools):
+                excluded = [tool for tool in self.resolved_tools if options.exclude_tools(tool)]
             else:
-                bindings = None if config.binding_scope == "iteration" else result.bindings
-                text = evaluation.format_result(result, bindings, self)
+                classes = tuple(options.exclude_tools)
+                excluded = [tool for tool in self.resolved_tools if isinstance(tool, classes)]
+
+            action = {"action": "eval_and_continue", "code": code}
+            failed = False
+            with vault.scope(options.vault):
+                try:
+                    result = await evaluation.run(
+                        self, code, self._bindings, action="eval_and_continue", excluded=excluded
+                    )
+                except EvalError as error:
+                    failed = True
+                    bindings = self._bindings
+                    text = truncate(evaluation.format_error(error), config.max_message_length)
+                except BaseException:
+                    await self._save_cut_short([{"at": now(), "evals": 1}], idle=True)
+                    raise
+                else:
+                    bindings = None if config.binding_scope == "iteration" else result.bindings
+                    text = evaluation.format_result(result, bindings, self)
+        finally:
+            if slot is not None:
+                slot.give_back()
 
         entry = {"at": now(), "evals": 1, "message_index": len(self._messages) - 1}
         messages = [
@@ -647,11 +655,24 @@ class _Start:
     config: Config
 
 
+class _EvaluationSlot(Protocol):
+    """A slot that a call's code takes just before it runs and gives back once
+    it has run, as the MCP server's evaluation slots are."""
+
+    async def take(self) -> bool:
+        """Waits for the slot and returns `True`, or `False` when the call was
+        given up first and its code must not run."""
+        ...
+
+    def give_back(self) -> None: ...
+
+
 @dataclass
 class _EvalOptions:
     vault: dict[str, Any]
     require_agent: type[Agent] | None
     exclude_tools: Sequence[type[Tool]] | Callable[[Tool], bool]
+    slot: _EvaluationSlot | None = None
 
 
 @dataclass

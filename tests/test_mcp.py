@@ -16,6 +16,7 @@ import pytest
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.auth.provider import AccessToken
 
 import evoca
 from evoca import (
@@ -77,6 +78,34 @@ class HoldAgent(Agent):
     """Agent whose evaluations take a moment."""
 
     tools = [HoldTool]
+
+
+class GateTool(Tool):
+    """Holds its evaluation open until the test opens the gate, and records who came in."""
+
+    gate = asyncio.Event()
+    inside: list[str] = []
+    entered: list[str] = []
+
+    @classmethod
+    def reset(cls):
+        cls.gate = asyncio.Event()
+        cls.inside = []
+        cls.entered = []
+
+    async def enter(self, who):
+        GateTool.entered.append(who)
+        GateTool.inside.append(who)
+        try:
+            await GateTool.gate.wait()
+        finally:
+            GateTool.inside.remove(who)
+
+
+class GateAgent(Agent):
+    """Agent whose evaluations wait at a gate."""
+
+    tools = [GateTool]
 
 
 class SlowStore(RecordingStore):
@@ -159,6 +188,11 @@ class DenyingLimiter:
 
 def session(session_id="session-1", **headers):
     return SessionContext(session_id=session_id, headers={"host": "test", **headers})
+
+
+def token_session(session_id, subject):
+    token = AccessToken(token=f"token-{session_id}", client_id="host", scopes=[], subject=subject)
+    return SessionContext(session_id=session_id, headers={"host": "test"}, access_token=token)
 
 
 def math_server(**options):
@@ -401,6 +435,87 @@ class TestAnonymousSessions:
         )
         assert HoldTool.most == 2
 
+    async def test_a_call_that_times_out_keeps_its_slot_until_its_code_ends(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent, name="gate", version="1", max_concurrent_evaluations=1, request_timeout=0.5
+        )
+        with pytest.raises(EvalError, match="It may still finish"):
+            await server.repl("await GateTool.enter('first')", session("first"))
+        with pytest.raises(EvalError, match="its code did not run; send it again"):
+            await server.repl("await GateTool.enter('second')", session("second"))
+        assert GateTool.inside == ["first"]
+        GateTool.gate.set()
+        await wait_until(lambda: GateTool.inside == [])
+        assert "```\n2\n```" in await server.repl("1 + 1", session("third"))
+        assert GateTool.entered == ["first"]
+
+    async def test_one_principal_holds_at_most_half_the_slots(self):
+        GateTool.reset()
+        server = MCPServer(GateAgent, name="gate", version="1", max_concurrent_evaluations=4)
+        callers = [("alice", 0), ("alice", 1), ("alice", 2), ("bob", 0), ("bob", 1)]
+        calls = [
+            asyncio.create_task(
+                server.repl(f"await GateTool.enter('{who}')", token_session(f"{who}-{index}", who))
+            )
+            for who, index in callers
+        ]
+        await wait_until(lambda: len(GateTool.inside) == 4)
+        await asyncio.sleep(0.05)
+        assert sorted(GateTool.inside) == ["alice", "alice", "bob", "bob"]
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
+        assert sorted(GateTool.entered) == ["alice"] * 3 + ["bob"] * 2
+
+    async def test_calls_without_a_principal_may_take_every_slot(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=3,
+            max_evaluations_per_principal=1,
+        )
+        calls = [
+            asyncio.create_task(server.repl("await GateTool.enter('nobody')", session(f"s{index}")))
+            for index in range(3)
+        ]
+        await wait_until(lambda: len(GateTool.inside) == 3)
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
+
+    async def test_a_principal_over_its_cap_waits_for_its_own_slot(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=3,
+            max_evaluations_per_principal=1,
+            request_timeout=1,
+        )
+        first = asyncio.create_task(
+            server.repl("await GateTool.enter('alice')", token_session("alice-0", "alice"))
+        )
+        await wait_until(lambda: GateTool.inside == ["alice"])
+        with pytest.raises(EvalError, match="its code did not run"):
+            await server.repl("await GateTool.enter('alice')", token_session("alice-1", "alice"))
+        assert "```\n2\n```" in await server.repl("1 + 1", token_session("bob-0", "bob"))
+        with pytest.raises(EvalError, match="It may still finish"):
+            await first
+        GateTool.gate.set()
+        await wait_until(lambda: GateTool.inside == [])
+        assert GateTool.entered == ["alice"]
+
+    def test_the_per_principal_cap_is_a_positive_integer(self):
+        for value in (0, -1, True, 1.5):
+            with pytest.raises(ValueError, match="max_evaluations_per_principal"):
+                MCPServer(MathAgent, name="m", version="1", max_evaluations_per_principal=value)
+
+    async def test_a_single_slot_still_serves_a_principal(self):
+        server = math_server(max_concurrent_evaluations=1)
+        assert "```\n2\n```" in await server.repl("1 + 1", token_session("s", "alice"))
+
     async def test_anonymous_agents_default_to_a_thirty_minute_idle_timeout(self):
         server = math_server()
         await server.repl("1", session())
@@ -531,12 +646,40 @@ class TestNamedSessions:
         )
         await asyncio.sleep(0.05)
         queued = asyncio.create_task(server.repl("ran = True", session("host-2")))
-        for call in (slow, queued):
-            with pytest.raises(EvalError, match=r"The call timed out after 200 ms\."):
-                await call
+        with pytest.raises(EvalError, match=r"timed out after 200 ms\. It may still finish"):
+            await slow
+        with pytest.raises(
+            EvalError,
+            match=r"timed out after 200 ms while it waited for its turn, and its code did not run",
+        ):
+            await queued
         await asyncio.sleep(0.3)
         text = await server.repl("slow_done, 'ran' in locals()", session("host-1"))
         assert "(True, False)" in text
+
+    async def test_calls_queued_behind_a_busy_agent_hold_no_slot(self):
+        GateTool.reset()
+        store = RecordingStore()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=2,
+            session=lambda context: {
+                "store": store,
+                "agent_id": f"mcp:user:{context.headers['x-user']}",
+            },
+        )
+        alice = [session(f"alice-{index}", **{"x-user": "alice"}) for index in range(2)]
+        calls = [
+            asyncio.create_task(server.repl("await GateTool.enter('alice')", context))
+            for context in alice
+        ]
+        await wait_until(lambda: GateTool.inside == ["alice"])
+        bob = session("bob", **{"x-user": "bob"})
+        assert "```\n2\n```" in await asyncio.wait_for(server.repl("1 + 1", bob), 5)
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
 
     async def test_an_agent_stopped_for_idleness_continues_from_the_store(self):
         store = RecordingStore()
