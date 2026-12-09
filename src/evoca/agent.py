@@ -126,6 +126,7 @@ class Agent:
         self._vault: Mapping[str, Any] = {}
         self._mode: StartMode = "normal"
         self._cancelled = False
+        self._caller_owned = False
         self._claims = 0
 
     @property
@@ -207,7 +208,10 @@ class Agent:
         The turn is abandoned: what it spent is saved, and it is marked idle so
         neither `resume` nor recovery runs it again. An agent stopped any other
         way mid-turn, as by its event loop shutting down, leaves the turn
-        running for them to finish.
+        running for them to finish, unless its caller owns it: an agent
+        `execute` started, or one used as an `async with` block, ends its turn
+        this way however it is cancelled, whichever of its caller and itself
+        the cancellation reaches first.
         """
         self._cancelled = True
         if self._task is not None:
@@ -220,6 +224,7 @@ class Agent:
             raise self._failure
 
     async def __aenter__(self) -> Self:
+        self._caller_owned = True
         return self
 
     async def __aexit__(self, *exception: object) -> None:
@@ -380,8 +385,13 @@ class Agent:
                     result=turn.cancelled.reason if turn.cancelled else turn.value,
                     bindings=turn.bindings,
                 )
-        except BaseException:
-            await self._save_cut_short(turn_usage, idle=self._cancelled)
+        except BaseException as error:
+            # Read here, not where the cancellation came from, so the order in
+            # which a shutdown cancels the caller and the agent does not matter.
+            final = self._cancelled or (
+                self._caller_owned and isinstance(error, asyncio.CancelledError)
+            )
+            await self._save_cut_short(turn_usage, idle=final)
             raise
 
         if not conversation_scope:

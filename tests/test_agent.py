@@ -942,6 +942,40 @@ class TestAbandonedTurns:
         await agent.wait()
         assert (await store.get("chat")).status == "running"
 
+    @pytest.mark.parametrize("pattern", ["execute", "async with", "start and call"])
+    async def test_a_shutdown_ends_a_turn_its_caller_owns_whichever_task_it_reaches_first(
+        self, model, pattern
+    ):
+        store = evoca.InMemoryStore()
+        model.answers_with(lambda messages: hang)
+
+        async def serve(agent_id):
+            if pattern == "execute":
+                await evoca.execute(MathAgent, "question", store=store, agent_id=agent_id)
+            elif pattern == "async with":
+                async with await evoca.start(MathAgent, store=store, agent_id=agent_id) as agent:
+                    await agent.call("question")
+            else:
+                agent = await evoca.start(MathAgent, store=store, agent_id=agent_id)
+                await agent.call("question")
+
+        for round_index in range(40):
+            agent_id = f"chat-{round_index}"
+            caller = asyncio.create_task(serve(agent_id))
+            await wait_until(lambda count=round_index + 1: len(model.requests) == count)
+            agent = evoca.lookup(agent_id)
+            assert agent is not None and agent._task is not None
+            # The same pass, in both orders, as asyncio.run cancels every task at once.
+            tasks = [caller, agent._task] if round_index % 2 else [agent._task, caller]
+            for task in tasks:
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            await agent.wait()
+            await asyncio.sleep(0)
+            expected = "running" if pattern == "start and call" else "idle"
+            assert (await store.get(agent_id)).status == expected, round_index
+
     async def test_a_normal_start_over_an_interrupted_turn_leaves_it_behind(self, model):
         store = evoca.InMemoryStore()
         limit = RateLimit(

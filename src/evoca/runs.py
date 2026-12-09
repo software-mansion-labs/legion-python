@@ -29,6 +29,10 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     owns the `agent_id`, the task is sent to it instead and it is left
     running.
 
+    The temporary agent belongs to the caller, so a cancelled run is over, as
+    after `Agent.cancel`, whether the cancellation reaches the caller or the
+    agent first, as at shutdown: neither `resume` nor recovery runs it again.
+
     Raises a `Cancelled` subclass when the turn ends without an answer:
     `MaxIterationsReached`, `MaxRetriesReached` or `RateLimited`; and
     `ClaimedElsewhere` when another process is running a turn of the
@@ -39,6 +43,7 @@ async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     except AlreadyStarted as error:
         return await error.agent.call(task)
 
+    agent._caller_owned = True
     try:
         result = await agent.call(task)
     except (Cancelled, ClaimedElsewhere):
