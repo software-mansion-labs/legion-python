@@ -57,6 +57,10 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("evoca")
 
 DEFAULT_TABLE = "evoca_agents"
+# A lock or unlock answers at once from a live server, so one that takes
+# longer went into a connection that died unnoticed, and every claim and
+# release of the process waits behind it.
+_CLAIM_TIMEOUT = 30.0
 CURRENT_VERSION = 1
 
 _COLUMNS = (
@@ -155,7 +159,8 @@ class PostgresStore:
 
     Serve each conversation from one process at a time; see `evoca.postgres`.
     The pool must hold at least two connections: one holds this process's
-    claims, the others save.
+    claims, the others save. Share one store per pool and table, as each
+    store holds a connection of its own for its claims while any are held.
     """
 
     def __init__(
@@ -219,6 +224,7 @@ class PostgresStore:
                 claimed = await connection.fetchval(
                     "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
                     self._claim_key(agent_id),
+                    timeout=_CLAIM_TIMEOUT,
                 )
             except BaseException:
                 await self._drop_claims(connection)
@@ -243,6 +249,7 @@ class PostgresStore:
                 await connection.execute(
                     "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
                     self._claim_key(agent_id),
+                    timeout=_CLAIM_TIMEOUT,
                 )
             except Exception:
                 await self._drop_claims(connection)
@@ -275,13 +282,19 @@ class PostgresStore:
         if connection is not None:
             with contextlib.suppress(Exception):
                 connection.remove_termination_listener(self._claims_listener)
-            await self.pool.release(connection)
+            # A reset that fails ends the connection, which the pool replaces.
+            with contextlib.suppress(Exception):
+                await self.pool.release(connection)
 
     async def _drop_claims(self, connection: Any) -> None:
         if self._claims_connection is connection:
             self._forget_claims()
         with contextlib.suppress(Exception):
             connection.remove_termination_listener(self._claims_listener)
+        # Ended rather than reset, since it may be dead or mid-query, so the
+        # server frees whatever locks it still holds and the pool replaces it.
+        with contextlib.suppress(Exception):
+            connection.terminate()
         with contextlib.suppress(Exception):
             await self.pool.release(connection)
 

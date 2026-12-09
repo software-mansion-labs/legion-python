@@ -462,6 +462,54 @@ class TestClaims:
         await own_store.release(later)
         await other_store.release(held)
 
+    async def test_a_connection_that_fails_its_reset_on_the_way_back_fails_no_release(
+        self, database, table, other_store
+    ):
+        failing = False
+
+        async def reset(connection):
+            if failing:
+                raise ConnectionError("the reset failed")
+            await connection.reset()
+
+        pool = await asyncpg.create_pool(
+            database=database, min_size=1, max_size=3, reset=reset, **CONNECTION
+        )
+        try:
+            store = PostgresStore(pool, table=table)
+            agent_id = new_id()
+            assert await store.claim(agent_id)
+            failing = True
+            await store.release(agent_id)
+            failing = False
+            assert await other_store.claim(agent_id)
+            await other_store.release(agent_id)
+            assert await store.claim(agent_id)
+            await store.release(agent_id)
+        finally:
+            await pool.close()
+
+    async def test_an_unlock_that_does_not_answer_in_time_ends_its_connection(
+        self, own_store, other_store, pool, monkeypatch
+    ):
+        agent_id = new_id()
+        assert await own_store.claim(agent_id)
+        backend = own_store._claims_connection.get_server_pid()
+        monkeypatch.setattr("evoca.postgres._CLAIM_TIMEOUT", 1e-9)
+        await own_store.release(agent_id)
+        monkeypatch.undo()
+        assert own_store._claims_connection is None
+        for _ in range(200):
+            alive = await pool.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", backend
+            )
+            if not alive and await other_store.claim(agent_id):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the connection that held the lock is still open")
+        await other_store.release(agent_id)
+
     async def test_a_turn_that_would_overlap_one_elsewhere_fails_and_saves_nothing(
         self, own_store, other_store, model
     ):
