@@ -35,9 +35,11 @@ from .rate_limiter import RateLimit, ResolvedRateLimit, Rule
 from .store import ConversationState, ExecutorState, Payload, Store, persistence_frequency
 from .tool import Tool, name_of
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
-_current: contextvars.ContextVar[Agent | None] = contextvars.ContextVar("evoca_agent", default=None)
+_current: contextvars.ContextVar[Agent | None] = contextvars.ContextVar(
+    "legion_agent", default=None
+)
 _agents: dict[str, Agent] = {}
 _classes: weakref.WeakValueDictionary[str, type[Agent]] = weakref.WeakValueDictionary()
 _background: set[asyncio.Task[Any]] = set()
@@ -76,8 +78,8 @@ class Agent:
     - `tools` - `Tool` classes, or instances for tools that take options, such
       as `AgentTool(agents=[...])`. Generated code reaches a tool by its class
       name, so two tools of one name, or one named `Help`, draw a warning.
-    - `config` - a dict of `evoca.Config` fields for this agent, over the
-      defaults of `evoca.configure` and under the options given to `start`.
+    - `config` - a dict of `legion.Config` fields for this agent, over the
+      defaults of `legion.configure` and under the options given to `start`.
     - `output_schema` - a JSON Schema for the result the model returns.
       Defaults to a string: text from `return`, or the value of the code of
       `eval_and_complete` as it is. A result that does not match another
@@ -93,8 +95,8 @@ class Agent:
       when the application drives the agent; over MCP the instructions are
       always generated.
 
-    A running agent is an instance of the class, made by `evoca.start` or
-    `evoca.execute`. It handles one request at a time, in the order they
+    A running agent is an instance of the class, made by `legion.start` or
+    `legion.execute`. It handles one request at a time, in the order they
     arrive, and keeps the conversation between them.
     """
 
@@ -165,7 +167,7 @@ class Agent:
         turn ends without an answer: `MaxIterationsReached`,
         `MaxRetriesReached` or `RateLimited`. Raises before sending anything
         when the agent's model cannot be reached at all (see
-        `evoca.llm.resolve`): `ValueError` for a malformed model string,
+        `legion.llm.resolve`): `ValueError` for a malformed model string,
         `LookupError` for an unknown provider, `ImportError` when the
         provider's SDK is not installed, and the SDK's own error, such as
         `openai.OpenAIError` for missing credentials. Raises
@@ -349,7 +351,7 @@ class Agent:
             if waiting is not None:
                 waiting.fail(reason)
         if self._announced:
-            telemetry.emit("evoca.agent.stopped", {"system_time": time.time()}, self._metadata())
+            telemetry.emit("legion.agent.stopped", {"system_time": time.time()}, self._metadata())
 
     def _metadata(self) -> dict[str, Any]:
         metadata: dict[str, Any] = {"agent": type(self), "agent_id": self.agent_id}
@@ -406,7 +408,7 @@ class Agent:
         metadata = {"agent": type(self), "message": self._messages[-1].content}
         progress = executor.Turn(messages=list(self._messages), bindings=self._bindings)
         try:
-            with telemetry.span("evoca.agent.message", metadata) as stop:
+            with telemetry.span("legion.agent.message", metadata) as stop:
                 before = sum(1 for message in self._messages if message.type == "assistant")
                 turn = await executor.run(
                     self,
@@ -565,7 +567,7 @@ class Agent:
             await limiter.enforce(self.agent_id, rules)
         except RateLimitExceeded as error:
             telemetry.emit(
-                "evoca.rate_limit.exceeded",
+                "legion.rate_limit.exceeded",
                 {"system_time": time.time()},
                 {
                     **self._metadata(),
@@ -790,7 +792,7 @@ def class_name(agent_class: type) -> str:
 def class_named(name: str) -> type[Agent] | None:
     """The agent class a stored name refers to, among those defined in this process.
 
-    A stored row names a class; it never makes Evoca import a module, so the
+    A stored row names a class; it never makes Legion import a module, so the
     module that defines the class must be imported before a conversation of
     it is resumed or recovered.
     """
@@ -812,7 +814,7 @@ async def start(
 ) -> Agent:
     """Starts a long-lived agent that keeps its conversation across calls.
 
-        agent = await evoca.start(AssistantAgent)
+        agent = await legion.start(AssistantAgent)
         answer = await agent.call("What is the capital of France?")
         follow_up = await agent.call("And its population?")
         await agent.stop()
@@ -823,8 +825,8 @@ async def start(
     the code that sent it, so a tool acts for whoever called, not for whoever
     started the agent.
 
-    - `store`, `agent_id` - persist the conversation; see `evoca.store`. A
-      store set with `evoca.configure` applies to every agent, and an agent
+    - `store`, `agent_id` - persist the conversation; see `legion.store`. A
+      store set with `legion.configure` applies to every agent, and an agent
       started inside another agent's run inherits that agent's. `agent_id`
       needs a store. Without an id one is generated: read `agent.agent_id`.
       An id belongs to one running agent, and a second start raises
@@ -838,19 +840,19 @@ async def start(
       start while another process runs a turn of the conversation raises
       `ClaimedElsewhere` and leaves nothing running and nothing saved.
     - `rate_limit` - a `RateLimit` checked when the agent starts and before
-      every turn; see `evoca.rate_limiter`. A denied start raises
+      every turn; see `legion.rate_limiter`. A denied start raises
       `RateLimited` and leaves nothing running and nothing saved.
     - `vault` - values put in the agent's vault for every request, over the
       caller's: the way to hand an agent something when it is started away
       from the code that holds it.
-    - any `evoca.Config` field, such as `model` or `max_iterations`
+    - any `legion.Config` field, such as `model` or `max_iterations`
     """
     enclosing = current_agent()
     store = store or (enclosing.store if enclosing else None) or configuration.settings.store
     if agent_id is None:
         agent_id = secrets.token_urlsafe(16)
     elif store is None:
-        raise ValueError("agent_id requires a store - pass one or set evoca.configure(store=...)")
+        raise ValueError("agent_id requires a store - pass one or set legion.configure(store=...)")
     valid_agent_id(agent_id)
 
     track_usage = configuration.settings.track_usage
@@ -903,7 +905,7 @@ async def start(
 
         tools = evaluation.tools_of(agent)
         system_prompt = prompt.system_prompt(agent_class, resolved_config, tools)
-        telemetry.emit("evoca.agent.started", {"system_time": time.time()}, agent._metadata())
+        telemetry.emit("legion.agent.started", {"system_time": time.time()}, agent._metadata())
         agent._announced = True
 
         state = stored.conversation_state if stored is not None else None
@@ -953,7 +955,7 @@ async def start(
     agent._vault = dict(vault or {})
     agent._task = asyncio.get_running_loop().create_task(
         agent._serve(finish, executor_state),
-        name=f"evoca-agent-{agent_id}",
+        name=f"legion-agent-{agent_id}",
     )
     # A task cancelled before its first step never runs its own cleanup.
     agent._task.add_done_callback(lambda _task: agent._close())

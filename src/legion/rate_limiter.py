@@ -10,13 +10,13 @@ policy. Give an agent a limiter and rules, and every turn is checked first:
             Rule({"email": "someone@example.com"}, Policy(window_seconds=86400, max_agents=5)),
         ],
     )
-    agent = await evoca.start(ChatAgent, store=store, rate_limit=limits)
+    agent = await legion.start(ChatAgent, store=store, rate_limit=limits)
 
 A turn runs only if every rule allows it. Rules are checked in the order
 given and the first that denies is the one reported, so put the rule whose
 denial you want reported first.
 
-`evoca.configure(rate_limiter=..., default_policy=...)` sets the limiter
+`legion.configure(rate_limiter=..., default_policy=...)` sets the limiter
 and the policy of rules given without one, leaving only the identities to
 the call site: `RateLimit(rules=[Rule({"ip": ip})])`. A limiter without rules
 runs the agent unlimited and logs a warning; pass `rules=[]` to opt out on
@@ -41,7 +41,7 @@ already allowed. Rules are not persisted, so pass `rate_limit` to `resume`
 again.
 
 `InMemoryRateLimiter` counts within one process. `PostgresRateLimiter` in
-`evoca.postgres` counts across every process that shares the table, except
+`legion.postgres` counts across every process that shares the table, except
 `max_running_agents`, which it caps per process. To keep the state
 elsewhere, implement `RateLimiter.enforce`.
 """
@@ -62,7 +62,7 @@ from .store import InMemoryStore, Payload
 if TYPE_CHECKING:
     from .store import Store
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
 _LIMITS = ("max_agents", "max_running_agents", "max_tokens", "max_evals")
 USAGE_LIMITS = ("max_tokens", "max_evals", "max_running_agents")
@@ -152,7 +152,7 @@ class RateLimit:
     """The `rate_limit` option of `start`: a limiter, rules, or both.
 
     What is left out is inherited: from the enclosing agent for a sub-agent,
-    else from `evoca.configure`. Rules given here replace inherited ones
+    else from `legion.configure`. Rules given here replace inherited ones
     as a whole.
     """
 
@@ -181,7 +181,7 @@ def resolve(
     """The limiter and rules to enforce for an agent about to start.
 
     Layers `given` over `inherited`, the enclosing agent's resolved limit
-    (found automatically inside an agent), over `evoca.configure`. Also
+    (found automatically inside an agent), over `legion.configure`. Also
     usable by an application to rate-limit its own work under the same
     configuration: resolve, then `await resolved.limiter.enforce(id, rules)`.
     """
@@ -213,7 +213,7 @@ def resolve(
     if rules and limiter is None:
         raise ValueError(
             "rate-limit rules need a limiter - pass RateLimit(limiter=...), set "
-            "evoca.configure(rate_limiter=...), or drop the rules when the parent agent "
+            "legion.configure(rate_limiter=...), or drop the rules when the parent agent "
             "runs without rate limiting"
         )
     if not rules:
@@ -359,7 +359,7 @@ def check_usage_limits_countable(
     if not track_usage and {"max_tokens", "max_evals"} & set(limits):
         raise ValueError(
             "rate-limit rules with max_tokens or max_evals need usage tracking, which "
-            "evoca.configure(track_usage=False) turns off"
+            "legion.configure(track_usage=False) turns off"
         )
 
 

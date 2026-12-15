@@ -19,7 +19,7 @@ class OpenAIProvider:
     Keyword arguments go to `openai.AsyncOpenAI` unchanged: `api_key` and
     `base_url` (read from `OPENAI_API_KEY` and `OPENAI_BASE_URL` when left
     out), `timeout`, `max_retries` and the rest. Needs the `openai` extra:
-    `pip install "evoca[openai]"`. Raises when it is made without credentials.
+    `pip install "swmansion-legion[openai]"`. Raises when it is made without credentials.
     """
 
     def __init__(self, **client_options: Any) -> None:
@@ -27,7 +27,7 @@ class OpenAIProvider:
             import openai
         except ImportError as error:
             raise ImportError(
-                'the openai provider needs the OpenAI SDK: install "evoca[openai]"'
+                'the openai provider needs the OpenAI SDK: install "swmansion-legion[openai]"'
             ) from error
         self._client_options = client_options
         # An HTTP client belongs to the event loop it first ran on, and an

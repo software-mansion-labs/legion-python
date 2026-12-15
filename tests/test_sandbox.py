@@ -15,9 +15,9 @@ import time
 
 import pytest
 
-from evoca import sandbox as sandboxes
-from evoca.sandbox import Evaluation, Limits, PythonSandbox, SandboxError
-from evoca.tool import Tool
+from legion import sandbox as sandboxes
+from legion.sandbox import Evaluation, Limits, PythonSandbox, SandboxError
+from legion.tool import Tool
 
 sandbox = PythonSandbox()
 request_user: contextvars.ContextVar[str] = contextvars.ContextVar("request_user", default="nobody")
@@ -272,7 +272,7 @@ class TestIsolation:
         "code",
         [
             "open('/etc/hosts').read()",
-            "open('/tmp/evoca-escape.txt', 'w').write('x')",
+            "open('/tmp/legion-escape.txt', 'w').write('x')",
             "import pathlib\npathlib.Path('/etc/hosts').read_text()",
             "import os\nos.listdir('/')",
             "import os\nos.environ['HOME']",
@@ -285,7 +285,7 @@ class TestIsolation:
             "import ctypes",
             "import threading",
             "import importlib",
-            "import evoca",
+            "import legion",
             "import sys\nsys.modules",
             "__import__('os')",
             "globals()",
@@ -302,12 +302,12 @@ class TestIsolation:
         assert "Traceback" in message
 
     async def test_the_host_environment_does_not_leak_into_the_worker(self):
-        os.environ["EVOCA_TEST_SECRET"] = "leaked"
+        os.environ["LEGION_TEST_SECRET"] = "leaked"
         try:
-            for code in ["import os\nos.getenv('EVOCA_TEST_SECRET')", "import os\nos.environ"]:
+            for code in ["import os\nos.getenv('LEGION_TEST_SECRET')", "import os\nos.environ"]:
                 assert "leaked" not in await error_of(code)
         finally:
-            del os.environ["EVOCA_TEST_SECRET"]
+            del os.environ["LEGION_TEST_SECRET"]
 
     async def test_no_file_is_written_by_sandboxed_code(self, tmp_path):
         target = tmp_path / "escape.txt"
@@ -391,7 +391,7 @@ class TestBindings:
         assert "NameError" in await error_of("count")
 
     async def test_bindings_are_plain_storable_data(self):
-        from evoca import _codec
+        from legion import _codec
 
         first = await run("count = EchoTool.add(1, 2)", [EchoTool()])
         revived = _codec.loads(_codec.dumps(first.bindings))
@@ -637,7 +637,7 @@ class TestHostileShapes:
         )
 
     async def test_blocking_tools_run_on_threads_of_their_own(self):
-        assert (await value_of("EchoTool.thread()", [EchoTool()])).startswith("evoca-tool")
+        assert (await value_of("EchoTool.thread()", [EchoTool()])).startswith("legion-tool")
 
     async def test_a_tool_that_is_never_awaited_is_cancelled_when_the_code_ends(self):
         tool = EchoTool()

@@ -1,4 +1,4 @@
-"""The tools that ship with Evoca."""
+"""The tools that ship with Legion."""
 
 from .agent_tool import AgentTool
 from .help import Help

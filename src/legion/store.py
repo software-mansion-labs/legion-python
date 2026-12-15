@@ -1,12 +1,12 @@
 """Persisting conversations across restarts.
 
-Evoca decides when to persist; a store decides where. Give an agent a store
+Legion decides when to persist; a store decides where. Give an agent a store
 and an id, and it continues the conversation saved under that id:
 
-    agent = await evoca.start(ChatAgent, store=store, agent_id="user_42:chat_7")
+    agent = await legion.start(ChatAgent, store=store, agent_id="user_42:chat_7")
 
 The system prompt is rebuilt on every start, so prompt and tool changes apply
-to restored conversations. `evoca.configure(store=...)` sets a store for
+to restored conversations. `legion.configure(store=...)` sets a store for
 every agent, and a sub-agent inherits its parent's.
 
 By default an agent saves after appending the user's message and again when
@@ -14,7 +14,7 @@ the turn completes, before the caller gets the answer, so an answer is a
 commit receipt. A store whose `persistence_frequency` is `"step"` is also
 saved after every eval result and recoverable error of a turn, with the
 position in the loop, so an interrupted turn can be finished later; see
-`evoca.resume` and `evoca.recover_interrupted`. Between the model
+`legion.resume` and `legion.recover_interrupted`. Between the model
 choosing to run code and the checkpoint that follows, a crash replays that
 code and its side effects.
 
@@ -23,14 +23,14 @@ chats per user keys by the chat. Leave it out and one is generated; read it
 back from `agent.agent_id`.
 
 `InMemoryStore` keeps conversations for the life of the process, which suits
-tests and development. `evoca.postgres.PostgresStore` keeps them in
+tests and development. `legion.postgres.PostgresStore` keeps them in
 Postgres. For anything else, implement the three methods of `Store`.
 
 A store is trusted: whoever can write its rows picks which of the agent
 classes defined in the process `resume` and recovery run, and the
 conversation they continue. Keep it where only the application writes. A
-row names a class, it never makes Evoca import one, and a conversation that
-holds a message Evoca never writes is refused when it is read. A
+row names a class, it never makes Legion import one, and a conversation that
+holds a message Legion never writes is refused when it is read. A
 conversation's size is not limited, as the store is trusted: one as large
 as the store keeps is saved and read back, up to 1 GB a row in Postgres.
 
@@ -39,7 +39,7 @@ order, holding what the provider reported plus `"at"` (milliseconds since the
 epoch), `"message_index"` (the position in the stored messages of the
 assistant message the request produced, or `None`) and `"evals": 1` when the
 request's action ran code. An `Agent.eval` call records `{"at", "evals": 1,
-"message_index"}` without tokens. `evoca.configure(track_usage=False)`
+"message_index"}` without tokens. `legion.configure(track_usage=False)`
 turns recording off.
 """
 
@@ -157,11 +157,11 @@ class Store(Protocol):
     step of a turn rather than at its start and end. One that several
     processes share may define two more async methods: `claim(agent_id)`,
     returning whether this process got the id, and `release(agent_id)`,
-    giving one claim up. Evoca holds a claim for every turn of the model and
+    giving one claim up. Legion holds a claim for every turn of the model and
     while a start reads and saves the row, so turns that would overlap across
     processes fail with `ClaimedElsewhere`, and recovery skips turns a live
     process is running. Without them, turns and recovery are kept apart
-    within one process only. See `evoca.postgres.PostgresStore.claim`.
+    within one process only. See `legion.postgres.PostgresStore.claim`.
     """
 
     async def get(self, agent_id: str) -> Payload | None:

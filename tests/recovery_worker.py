@@ -8,10 +8,10 @@ import sys
 
 import asyncpg
 
-import evoca
-from evoca import llm
-from evoca.llm import Completion
-from evoca.postgres import PostgresStore
+import legion
+from legion import llm
+from legion.llm import Completion
+from legion.postgres import PostgresStore
 from tests import support  # noqa: F401 - defines ChargeAgent, which the stored row names
 from tests.test_postgres import CONNECTION, DATABASE
 
@@ -31,8 +31,8 @@ class SlowModel:
 async def main(table: str) -> None:
     pool = await asyncpg.create_pool(database=DATABASE, min_size=1, max_size=4, **CONNECTION)
     llm.register("slow", SlowModel())
-    evoca.configure(model="slow:test")
-    recovered = await evoca.recover_interrupted([PostgresStore(pool, table=table)], scan_limit=10)
+    legion.configure(model="slow:test")
+    recovered = await legion.recover_interrupted([PostgresStore(pool, table=table)], scan_limit=10)
     print("recovered", recovered, flush=True)
     await pool.close()
 

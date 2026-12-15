@@ -1,8 +1,8 @@
-"""The scripts Legion's README, guides and tests show a model writing, in Python.
+"""The scripts Legion for Elixir's README, guides and tests show a model writing, in Python.
 
-Each is the translation of a Lua script from Legion, run through the sandbox
-the way an agent's code runs. The README snippet is read from README.md, so
-if that test fails the README needs a fix.
+Each is the translation of a Lua script from Legion for Elixir, run through
+the sandbox the way an agent's code runs. The README snippet is read from
+README.md, so if that test fails the README needs a fix.
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ import re
 
 import pytest
 
-from evoca import Tool, vault
-from evoca.sandbox import Limits, PythonSandbox, SandboxError
+from legion import Tool, vault
+from legion.sandbox import Limits, PythonSandbox, SandboxError
 
 sandbox = PythonSandbox()
 README = pathlib.Path(__file__).parent.parent / "README.md"

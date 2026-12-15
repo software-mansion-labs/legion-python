@@ -54,7 +54,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      EVOCA_REQUIRE_POSTGRES: "1"
+      LEGION_REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,8 +80,8 @@ jobs:
       - run: uv build
       - name: Run the built wheel in a clean environment, without and with its extras
         run: |
-          wheel="file://$PWD/$(ls dist/evoca-*.whl)"
-          uv run --isolated --no-project --with "evoca @ $wheel" \
+          wheel="file://$PWD/$(ls dist/swmansion_legion-*.whl)"
+          uv run --isolated --no-project --with "swmansion-legion @ $wheel" \
             python -I .github/workflows/check_wheel.py
-          uv run --isolated --no-project --with "evoca[mcp,openai,postgres] @ $wheel" \
+          uv run --isolated --no-project --with "swmansion-legion[mcp,openai,postgres] @ $wheel" \
             python -I .github/workflows/check_wheel.py --extras

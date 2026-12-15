@@ -34,7 +34,7 @@ class Scope:
 
 
 _scope: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(
-    "evoca_evaluation", default=None
+    "legion_evaluation", default=None
 )
 
 
@@ -71,7 +71,7 @@ async def run(
 
     outcome: Evaluation | EvalError
     try:
-        with telemetry.span("evoca.sandbox.eval", {"agent": type(agent), "code": code}) as stop:
+        with telemetry.span("legion.sandbox.eval", {"agent": type(agent), "code": code}) as stop:
             try:
                 outcome = await _guarded(agent, code, bindings, tools, references)
             except EvalError as error:

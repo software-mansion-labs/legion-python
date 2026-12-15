@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from evoca import Agent, Tool, vault
+from legion import Agent, Tool, vault
 
 
 class MathTool(Tool):
@@ -101,7 +101,7 @@ class RecordingStore:
     """An in-memory store that remembers every payload it was given."""
 
     def __init__(self, persistence_frequency="turn"):
-        from evoca import InMemoryStore
+        from legion import InMemoryStore
 
         self.persistence_frequency = persistence_frequency
         self.inner = InMemoryStore()

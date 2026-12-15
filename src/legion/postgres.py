@@ -1,17 +1,19 @@
 """A store and a rate limiter kept in Postgres, through an `asyncpg` pool.
 
     pool = await asyncpg.create_pool(dsn)
-    await evoca.postgres.migrate(pool)
+    await legion.postgres.migrate(pool)
 
     store = PostgresStore(pool)
     limiter = PostgresRateLimiter(pool)
-    evoca.configure(store=store, rate_limiter=limiter)
+    legion.configure(store=store, rate_limiter=limiter)
 
 One table holds one row per conversation: the store writes the conversation
 and its usage, the limiter its rate-limit identity, and the limiter counts
-what the store wrote. Both take a `table` name, `evoca_agents` by default;
-give them the same one. Needs the `postgres` extra:
-`pip install "evoca[postgres]"`.
+what the store wrote. They and `migrate` take a `table` name, `legion_agents`
+by default; give all three the same one. Other Legion implementations default
+to the same table name with other columns, so pick another `table` when one
+shares the database. Needs the `postgres` extra:
+`pip install "swmansion-legion[postgres]"`.
 
 `migrate` creates the table and is safe to run on every start, from every
 process at once: it applies only the schema versions the table has not seen,
@@ -20,7 +22,7 @@ through a migration tool of your own, take them from `migration_sql`.
 
 Several processes may share the table, but each conversation is served by
 one process at a time: send every request for an `agent_id` to the same
-process, as Evoca keeps the running agent in memory. What it guards itself
+process, as Legion keeps the running agent in memory. What it guards itself
 is the turn: each turn of the model claims its `agent_id` for its process
 while it runs, with a Postgres advisory lock (see `PostgresStore.claim`).
 A turn that would overlap one another process is running fails with
@@ -54,9 +56,9 @@ from .store import ConversationState, Payload, PersistenceFrequency
 if TYPE_CHECKING:
     import asyncpg
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
-DEFAULT_TABLE = "evoca_agents"
+DEFAULT_TABLE = "legion_agents"
 # A lock or unlock answers at once from a live server, so one that takes
 # longer went into a connection that died unnoticed, and every claim and
 # release of the process waits behind it.
@@ -130,7 +132,7 @@ async def migrate(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> None:
     async with pool.acquire() as connection, connection.transaction():
         await connection.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            f"evoca_migrate:{_identifier(table)}",
+            f"legion_migrate:{_identifier(table)}",
         )
         if await _version(connection, table) >= CURRENT_VERSION:
             return
@@ -147,17 +149,17 @@ async def rollback(pool: asyncpg.Pool, table: str = DEFAULT_TABLE) -> None:
 
 
 class PostgresStore:
-    """An `evoca.store.Store` on a Postgres table.
+    """An `legion.store.Store` on a Postgres table.
 
     `persistence_frequency="step"` also saves every step of a turn, so an
-    interrupted turn can be finished later; see `evoca.store`.
+    interrupted turn can be finished later; see `legion.store`.
 
-    A conversation is kept as a compressed blob, readable only through Evoca,
+    A conversation is kept as a compressed blob, readable only through Legion,
     one row per conversation, upserted on every save. Usage is a `jsonb[]`
     with one element per request. The row's `status` flips to `'running'`
     when a turn starts and back to `'idle'` when it completes.
 
-    Serve each conversation from one process at a time; see `evoca.postgres`.
+    Serve each conversation from one process at a time; see `legion.postgres`.
     The pool must hold at least two connections: one holds this process's
     claims, the others save. Share one store per pool and table, as each
     store holds a connection of its own for its claims while any are held.
@@ -205,8 +207,8 @@ class PostgresStore:
         """Claims `agent_id` for this process, and returns whether it got it:
         `False` while another process holds it. `release` gives it up.
 
-        Evoca claims an id for every turn of the model, and while a start
-        decides what to do with the stored row; see `evoca.postgres`. A claim
+        Legion claims an id for every turn of the model, and while a start
+        decides what to do with the stored row; see `legion.postgres`. A claim
         is a session-level advisory lock on the table and the id. All of the
         store's claims share one connection of the pool, taken with the first
         and given back with the last, so they hold one connection whatever
@@ -352,7 +354,7 @@ class PostgresStore:
 
 
 class PostgresRateLimiter:
-    """An `evoca.rate_limiter.RateLimiter` that counts across every process on the table.
+    """An `legion.rate_limiter.RateLimiter` that counts across every process on the table.
 
     All of an agent's rules are evaluated inside one transaction: the limiter
     locks every distinct identity (in a global order, so agents naming the

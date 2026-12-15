@@ -155,7 +155,7 @@ async def run(
             return finished(cancelled=MaxIterationsReached())
 
         metadata = {"agent": type(agent), "iteration": iteration}
-        with telemetry.span("evoca.iteration", metadata) as stop:
+        with telemetry.span("legion.iteration", metadata) as stop:
             action, failure = await _next_action(agent, conversation, usage, iteration)
             stop["action"] = action.get("action") if action else None
 
@@ -234,7 +234,7 @@ async def _next_action(
         "iteration": iteration,
     }
 
-    with telemetry.span("evoca.llm.request", metadata) as stop:
+    with telemetry.span("legion.llm.request", metadata) as stop:
         try:
             async with asyncio.timeout(config.llm_timeout):
                 completion = await llm.generate_object(

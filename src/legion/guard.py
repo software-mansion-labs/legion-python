@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from .agent import Agent
     from .tool import Tool
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ async def review(
     verdict = await _verdict(guard, code, context, timeout)
     if isinstance(verdict, Deny):
         telemetry.emit(
-            "evoca.eval_guard.denied",
+            "legion.eval_guard.denied",
             {},
             {"agent": context.agent, "guard": guard, "code": code, "reason": verdict.reason},
         )
@@ -164,7 +164,7 @@ class LLMGuard:
 
     The reviewing model sees the policy, the agent's name, the tools the code
     may call and the code itself - not the conversation. `model` defaults to
-    Evoca's default model, whatever model the agent runs on. Without a
+    Legion's default model, whatever model the agent runs on. Without a
     `policy` it reviews against `DEFAULT_POLICY`, which denies code that goes
     after the host rather than the task; the sandbox already keeps code from
     most of that, so the default earns its keep against what a tool can be

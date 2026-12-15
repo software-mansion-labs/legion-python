@@ -63,11 +63,11 @@ _MAX_HOST_CALLS = 100_000
 _MAX_PENDING_CALLS = 1_000
 _KILL_GRACE_SECONDS = 5.0
 _LIST_NAMES = "[*locals()]"
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 _LOST_VARIABLES = "[The variables of earlier executions could not be restored and were dropped.]\n"
 # Plain tool methods get threads of their own, so tools that block cannot
 # starve the event loop's default executor, which DNS lookups share.
-_TOOL_THREADS = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="evoca-tool")
+_TOOL_THREADS = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="legion-tool")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,7 +104,7 @@ class Sandbox(Protocol):
 
     `bindings` is the state that persists between evaluations: an opaque value
     owned by the sandbox, made of text, numbers, lists, dicts and bytes so a
-    store can keep it. `None` always means a fresh state. Evoca threads it
+    store can keep it. `None` always means a fresh state. Legion threads it
     from one evaluation to the next without looking inside, beyond
     `binding_names`.
     """

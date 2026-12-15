@@ -1,11 +1,11 @@
 """Model access: one structured request, behind `provider:model` strings.
 
-Evoca asks a model for exactly one thing, a JSON object that matches a
+Legion asks a model for exactly one thing, a JSON object that matches a
 schema, so a provider is one method. `openai` ships, built on the official
 SDK, and with it every server that speaks the OpenAI Chat Completions API:
 
-    from evoca import llm
-    from evoca.llm.openai import OpenAIProvider
+    from legion import llm
+    from legion.llm.openai import OpenAIProvider
 
     llm.register("lmstudio", OpenAIProvider(base_url="http://localhost:1234/v1", api_key="-"))
 
@@ -47,7 +47,7 @@ class Provider(Protocol):
         """Asks `model` to continue `messages` with one JSON object matching `schema`.
 
         `model` is the part of the model string after the provider's name.
-        Raise on a failed request: Evoca feeds the failure back to the loop
+        Raise on a failed request: Legion feeds the failure back to the loop
         and retries, up to the agent's `max_retries`.
         """
         ...
@@ -79,7 +79,7 @@ def resolve(model: str) -> tuple[Provider, str]:
 
     Builds a built-in provider on first use, so a malformed string, an
     unknown provider, a missing SDK or missing credentials raise here, before
-    any request. Evoca calls it before every turn, so these fail the call
+    any request. Legion calls it before every turn, so these fail the call
     instead of being retried as failed requests.
     """
     provider_name, separator, model_name = (
@@ -96,7 +96,7 @@ def _provider(name: str) -> Provider:
             known = ", ".join(sorted({*_providers, *_factories}))
             raise LookupError(
                 f"no model provider named {name!r} (known: {known}); "
-                "add one with evoca.llm.register()"
+                "add one with legion.llm.register()"
             )
         _providers[name] = _factories[name]()
     return _providers[name]

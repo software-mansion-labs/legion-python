@@ -22,7 +22,7 @@ no evaluation answers every `repl` call with a tool error.
 ## Sessions are agents
 
 Every `repl` call runs in a regular agent, started with the options
-`evoca.start` takes. `session` decides which: it receives a `SessionContext`
+`legion.start` takes. `session` decides which: it receives a `SessionContext`
 for the call and returns those options.
 
     def session(context: SessionContext) -> dict:
@@ -70,7 +70,7 @@ stdio there is one caller and one agent, whatever the revision.
   so a retry runs the code a second time.
 - A session's agent keeps the last 40 messages of its conversation, and
   1 MB of variables unless `max_bindings_bytes` is set for it, in the
-  agent's `config`, with `evoca.configure` or by `session`: the host's
+  agent's `config`, with `legion.configure` or by `session`: the host's
   model keeps its own history. Over HTTP, at most `max_sessions` sessions,
   100 by default, are open at once; see `MCPServer.streamable_http_app`.
 - At most `max_concurrent_evaluations` calls, eight by default, evaluate at
@@ -98,7 +98,7 @@ stdio there is one caller and one agent, whatever the revision.
   cannot reach a server on localhost through DNS rebinding. Requests with
   no `Origin`, as CLI and desktop hosts send them, are served.
 
-Needs the `mcp` extra: `pip install "evoca[mcp]"`.
+Needs the `mcp` extra: `pip install "swmansion-legion[mcp]"`.
 """
 
 from __future__ import annotations
@@ -140,7 +140,7 @@ from .errors import (
 from .tool import Tool
 from .tools.help import HELP
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
 DEFAULT_INSTRUCTIONS_BUDGET = 2048
 DEFAULT_IDLE_TIMEOUT = 30 * 60.0
@@ -340,7 +340,7 @@ class MCPServer:
         failure: EvalError | None = None
         text = ""
         slot = _Slot(self._slots, _principal(context.access_token))
-        with telemetry.span("evoca.mcp.call", metadata) as stop:
+        with telemetry.span("legion.mcp.call", metadata) as stop:
             try:
                 async with asyncio.timeout(self.request_timeout):
                     text = await agent.eval(
@@ -397,7 +397,7 @@ class MCPServer:
             "session_id": context.session_id,
             "tool": tool,
         }
-        with telemetry.span("evoca.mcp.call", metadata) as stop:
+        with telemetry.span("legion.mcp.call", metadata) as stop:
             stop["success"] = True
             if tool is None:
                 return prompt.tool_index(self._tools)

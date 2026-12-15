@@ -25,7 +25,7 @@ class Tool:
 
     Generated code calls public methods on a global named after the class:
     `OrdersTool.track(7)`, or `await OrdersTool.track(7)` for an `async def`.
-    Plain methods run on a pool of threads of Evoca's own, `async` ones on
+    Plain methods run on a pool of threads of Legion's own, `async` ones on
     the event loop, where the code can run several at once. Names starting with an underscore
     are shown in the source and cannot be called. Anything a method returns
     can reach the model, so keep each tool a small facade that returns plain
@@ -51,7 +51,7 @@ class Tool:
             hook = cls.__dict__.get(name)
             if hook is not None and not _takes_only_self(hook):
                 raise TypeError(
-                    f"{cls.__qualname__}.{name} is taken as the tool's {name}: Evoca calls it "
+                    f"{cls.__qualname__}.{name} is taken as the tool's {name}: Legion calls it "
                     "without arguments and generated code cannot call it. Rename the method."
                 )
 

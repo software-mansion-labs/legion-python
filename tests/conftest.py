@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 
-import evoca
-from evoca import agent as agents
-from evoca import config as configuration
-from evoca import llm, telemetry
-from evoca.llm import Completion
+import legion
+from legion import agent as agents
+from legion import config as configuration
+from legion import llm, telemetry
+from legion.llm import Completion
 
 
 def _load_env_file() -> None:
@@ -27,15 +27,15 @@ def _load_env_file() -> None:
             os.environ.setdefault(name.removeprefix("export ").strip(), value.strip().strip("\"'"))
 
 
-if os.environ.get("EVOCA_LIVE_TESTS") == "1":
+if os.environ.get("LEGION_LIVE_TESTS") == "1":
     _load_env_file()
     # The key belongs to api.openai.com, whatever endpoint the shell exports.
     os.environ.pop("OPENAI_BASE_URL", None)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    live = os.environ.get("EVOCA_LIVE_TESTS") == "1" and bool(os.environ.get("OPENAI_API_KEY"))
-    skip = pytest.mark.skip(reason="live model tests need EVOCA_LIVE_TESTS=1 and OPENAI_API_KEY")
+    live = os.environ.get("LEGION_LIVE_TESTS") == "1" and bool(os.environ.get("OPENAI_API_KEY"))
+    skip = pytest.mark.skip(reason="live model tests need LEGION_LIVE_TESTS=1 and OPENAI_API_KEY")
     for item in items:
         if "live" in item.keywords and not live:
             item.add_marker(skip)
@@ -109,7 +109,7 @@ async def clean_state():
 def model():
     scripted = ScriptedModel()
     llm.register("scripted", scripted)
-    evoca.configure(model="scripted:test")
+    legion.configure(model="scripted:test")
     yield scripted
     llm.unregister("scripted")
 
@@ -119,17 +119,17 @@ def events():
     """Collects telemetry events as (name, measurements, metadata)."""
     collected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     names = [
-        "evoca.agent.started",
-        "evoca.agent.stopped",
-        "evoca.eval_guard.denied",
-        "evoca.rate_limit.exceeded",
+        "legion.agent.started",
+        "legion.agent.stopped",
+        "legion.eval_guard.denied",
+        "legion.rate_limit.exceeded",
     ]
     for span in (
-        "evoca.agent.message",
-        "evoca.iteration",
-        "evoca.llm.request",
-        "evoca.sandbox.eval",
-        "evoca.mcp.call",
+        "legion.agent.message",
+        "legion.iteration",
+        "legion.llm.request",
+        "legion.sandbox.eval",
+        "legion.mcp.call",
     ):
         names += [f"{span}.start", f"{span}.stop", f"{span}.exception"]
     telemetry.attach("test-events", names, lambda *event: collected.append(event))

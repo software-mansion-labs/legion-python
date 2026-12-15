@@ -1,5 +1,5 @@
 [project]
-name = "evoca"
+name = "swmansion-legion"
 version = "0.1.0"
 description = "A Python runtime for AI agents that live inside your application and get things done by writing code"
 readme = "README.md"
@@ -31,19 +31,22 @@ mcp = ["mcp>=2.3.0"]
 postgres = ["asyncpg>=0.32.0"]
 
 [project.urls]
-Homepage = "https://github.com/software-mansion-labs/evoca-python"
-Repository = "https://github.com/software-mansion-labs/evoca-python"
-Changelog = "https://github.com/software-mansion-labs/evoca-python/blob/main/CHANGELOG.md"
-Issues = "https://github.com/software-mansion-labs/evoca-python/issues"
-Legion = "https://github.com/software-mansion/legion"
+Homepage = "https://github.com/software-mansion-labs/legion-python"
+Repository = "https://github.com/software-mansion-labs/legion-python"
+Changelog = "https://github.com/software-mansion-labs/legion-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/software-mansion-labs/legion-python/issues"
+"Legion for Elixir" = "https://github.com/software-mansion/legion"
 
 [build-system]
 requires = ["uv_build>=0.8.9,<0.9.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+module-name = "legion"
+
 [dependency-groups]
 dev = [
-    "evoca[mcp,openai,postgres]",
+    "swmansion-legion[mcp,openai,postgres]",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.4.1.post1",
@@ -56,7 +59,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
-    "live: calls a real model, runs only with EVOCA_LIVE_TESTS=1 and OPENAI_API_KEY",
+    "live: calls a real model, runs only with LEGION_LIVE_TESTS=1 and OPENAI_API_KEY",
     "postgres: needs a development Postgres on localhost",
 ]
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import pprint
 
-import evoca
-from evoca import Agent, AgentTool, Config, Tool, prompt
-from evoca.evaluation import format_error, format_result
-from evoca.sandbox import Evaluation, PythonSandbox
-from evoca.tools.help import HELP
+import legion
+from legion import Agent, AgentTool, Config, Tool, prompt
+from legion.evaluation import format_error, format_result
+from legion.sandbox import Evaluation, PythonSandbox
+from legion.tools.help import HELP
 from tests.support import MathAgent, MathTool, NoToolAgent
 
 
@@ -42,7 +42,7 @@ class StructuredAgent(Agent):
 
 
 def system_prompt(agent_class, mode="executor", **config):
-    tools = (*evoca.agent.resolve_tools(agent_class), HELP)
+    tools = (*legion.agent.resolve_tools(agent_class), HELP)
     return prompt.system_prompt(agent_class, Config(**config), tools, mode=mode)
 
 
@@ -148,7 +148,7 @@ class TestMcpPrompt:
 
 class TestFormatting:
     async def formatted(self, value, names=(), output="", **config):
-        agent = await evoca.start(MathAgent, **config)
+        agent = await legion.start(MathAgent, **config)
         bindings = {"state": b"", "names": list(names)}
         return format_result(Evaluation(value, bindings, output), bindings, agent)
 
@@ -221,11 +221,11 @@ class TestFormatting:
         assert format_error("bad \udcff byte") == "bad ? byte"
 
     async def test_variables_past_max_bindings_bytes_fail_the_execution(self):
-        agent = await evoca.start(MathAgent, max_bindings_bytes=2_000)
+        agent = await legion.start(MathAgent, max_bindings_bytes=2_000)
         await agent.eval("small = 'x' * 10")
         try:
             await agent.eval("big = 'y' * 100_000")
-        except evoca.EvalError as error:
+        except legion.EvalError as error:
             assert "over the 2000 byte limit" in str(error)
             assert "keep less in variables" in str(error)
         else:
@@ -233,7 +233,7 @@ class TestFormatting:
         assert "False" in await agent.eval("'big' in locals()")
 
     async def test_the_size_check_is_skipped_under_iteration_scope(self):
-        agent = await evoca.start(MathAgent, max_bindings_bytes=2_000, binding_scope="iteration")
+        agent = await legion.start(MathAgent, max_bindings_bytes=2_000, binding_scope="iteration")
         assert "100000" in await agent.eval("big = 'y' * 100_000\nlen(big)")
 
 

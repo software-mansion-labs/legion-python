@@ -13,7 +13,7 @@ from .errors import AlreadyStarted, Cancelled, ClaimedElsewhere, NotRecoverable,
 from .rate_limiter import RateLimit
 from .store import Payload, Store
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
 Step = tuple[type[Agent], str | Callable[[Any], Any]]
 
@@ -21,7 +21,7 @@ Step = tuple[type[Agent], str | Callable[[Any], Any]]
 async def execute(agent_class: type[Agent], task: Any, **options: Any) -> Any:
     """Runs an agent on a single task and returns the result.
 
-        summary = await evoca.execute(ResearchAgent, "Summarize the asyncio tutorial")
+        summary = await legion.execute(ResearchAgent, "Summarize the asyncio tutorial")
 
     Starts a temporary agent, waits for the task to complete, then stops it.
     Takes the options of `start`, so a one-off run can continue and persist a
@@ -67,7 +67,7 @@ async def parallel(
 ) -> list[Any]:
     """Runs several agents at once and returns their results in task order.
 
-        research, analysis = await evoca.parallel([
+        research, analysis = await legion.parallel([
             (ResearchAgent, "Find recent asyncio blog posts"),
             (AnalysisAgent, "Summarize market trends"),
         ])
@@ -93,7 +93,7 @@ async def pipeline(steps: Sequence[Step]) -> Any:
     A step's task is text, or a function that builds the task from the
     previous step's result:
 
-        post = await evoca.pipeline([
+        post = await legion.pipeline([
             (ResearchAgent, "Find recent Python news"),
             (WriterAgent, lambda research: f"Write a summary based on: {research}"),
             (EditorAgent, lambda draft: f"Polish this draft: {draft}"),
@@ -206,7 +206,7 @@ async def recover_interrupted(
     names the class, and a run that fails is logged and skipped. Call it
     after the stores are ready, and keep the task so it is not collected:
 
-        recovery = asyncio.create_task(evoca.recover_interrupted([store], scan_limit=100))
+        recovery = asyncio.create_task(legion.recover_interrupted([store], scan_limit=100))
 
     The vault and rate-limit rules are not stored, so a recovered turn runs
     with neither unless `start_options` gives them: it is called with each
@@ -285,7 +285,7 @@ def _store(options: dict[str, Any], operation: str) -> Store:
     )
     if store is None:
         raise ValueError(
-            f"{operation}() requires a store - pass one or set evoca.configure(store=...)"
+            f"{operation}() requires a store - pass one or set legion.configure(store=...)"
         )
     return store
 

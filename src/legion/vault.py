@@ -8,7 +8,7 @@ process and can only call tool methods. A long-lived agent shared by
 several callers sees each caller's values in turn, never a mix.
 
     vault.put("current_user", user)
-    answer = await evoca.execute(SupportAgent, "Where is my order?")
+    answer = await legion.execute(SupportAgent, "Where is my order?")
 
     class OrdersTool(Tool):
         def my_orders(self):
@@ -29,7 +29,7 @@ from types import MappingProxyType
 from typing import Any
 
 _values: contextvars.ContextVar[Mapping[str, Any]] = contextvars.ContextVar(
-    "evoca_vault", default=MappingProxyType({})
+    "legion_vault", default=MappingProxyType({})
 )
 
 

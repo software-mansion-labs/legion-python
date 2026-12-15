@@ -7,9 +7,9 @@ import zlib
 
 import pytest
 
-from evoca import Image, InMemoryStore, Text, _codec
-from evoca.messages import Message
-from evoca.store import ConversationState, ExecutorState, Payload, persistence_frequency
+from legion import Image, InMemoryStore, Text, _codec
+from legion.messages import Message
+from legion.store import ConversationState, ExecutorState, Payload, persistence_frequency
 
 
 class StepStore(InMemoryStore):
@@ -129,7 +129,7 @@ class TestConversationState:
             {"type": "user", "content": "hi", "at": "soon"},
         ],
     )
-    def test_a_stored_message_of_a_shape_evoca_never_writes_is_refused(self, message):
+    def test_a_stored_message_of_a_shape_legion_never_writes_is_refused(self, message):
         forged = zlib.compress(_codec.dumps({"messages": [message]}))
         with pytest.raises(ValueError, match="stored message"):
             ConversationState.loads(forged)

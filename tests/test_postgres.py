@@ -1,10 +1,10 @@
 """The Postgres store and rate limiter, against a development Postgres on localhost.
 
-Uses a database of its own, `evoca_python_test`, created on first use. The
+Uses a database of its own, `legion_python_test`, created on first use. The
 connection comes from POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and
 POSTGRES_PASSWORD, defaulting to postgres:postgres@localhost:5432. Without a
 reachable server every test here is skipped, and says so; with
-EVOCA_REQUIRE_POSTGRES=1, as in CI, they fail instead.
+LEGION_REQUIRE_POSTGRES=1, as in CI, they fail instead.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ import uuid
 import asyncpg
 import pytest
 
-import evoca
-from evoca import (
+import legion
+from legion import (
     ClaimedElsewhere,
     NotRecoverable,
     Policy,
@@ -34,8 +34,8 @@ from evoca import (
     RateLimitExceeded,
     Rule,
 )
-from evoca.messages import Message
-from evoca.postgres import (
+from legion.messages import Message
+from legion.postgres import (
     CURRENT_VERSION,
     PostgresRateLimiter,
     PostgresStore,
@@ -44,13 +44,13 @@ from evoca.postgres import (
     migration_sql,
     rollback,
 )
-from evoca.store import ConversationState, ExecutorState, Payload
+from legion.store import ConversationState, ExecutorState, Payload
 from tests.conftest import continue_with, reply
 from tests.support import MathAgent, wait_until
 
 pytestmark = pytest.mark.postgres
 
-DATABASE = "evoca_python_test"
+DATABASE = "legion_python_test"
 CONNECTION = {
     "host": os.environ.get("POSTGRES_HOST", "localhost"),
     "port": int(os.environ.get("POSTGRES_PORT", "5432")),
@@ -76,7 +76,7 @@ def database() -> str:
     try:
         asyncio.run(create())
     except (TimeoutError, OSError, asyncpg.PostgresError) as error:
-        if os.environ.get("EVOCA_REQUIRE_POSTGRES") == "1":
+        if os.environ.get("LEGION_REQUIRE_POSTGRES") == "1":
             raise
         pytest.skip(f"no development Postgres reachable on {CONNECTION['host']}: {error!r}")
     return DATABASE
@@ -121,18 +121,18 @@ async def other_store(database, table):
 def another_process():
     """Runs the block as another process on the same database would: with running agents of
     its own, so only Postgres keeps the two apart."""
-    saved = evoca.agent._agents
-    evoca.agent._agents = {}
+    saved = legion.agent._agents
+    legion.agent._agents = {}
     try:
         yield
     finally:
-        evoca.agent._agents = saved
+        legion.agent._agents = saved
 
 
 def interrupted_row(agent_id, agent_class=MathAgent):
     return Payload(
         agent_id=agent_id,
-        agent_class=evoca.agent.class_name(agent_class),
+        agent_class=legion.agent.class_name(agent_class),
         status="running",
         usage=[],
         conversation_state=ConversationState((Message("user", "charge it"),)),
@@ -180,7 +180,7 @@ async def insert_agent(
 
     now = datetime.datetime.now(datetime.UTC)
     await pool.execute(
-        "INSERT INTO evoca_agents (agent_id, ratelimit_metadata, started_at, usage, updated_at, status) "
+        "INSERT INTO legion_agents (agent_id, ratelimit_metadata, started_at, usage, updated_at, status) "
         "VALUES ($1, $2::jsonb, $3, $4::jsonb[], $5, $6)",
         agent_id,
         json.dumps(identity),
@@ -200,11 +200,11 @@ async def listening(pool):
         received.put_nowait(payload)
 
     async with pool.acquire() as connection:
-        await connection.add_listener("evoca_agents", listener)
+        await connection.add_listener("legion_agents", listener)
         try:
             yield received
         finally:
-            await connection.remove_listener("evoca_agents", listener)
+            await connection.remove_listener("legion_agents", listener)
 
 
 async def denied(limiter, agent_id, rules) -> RateLimitExceeded:
@@ -237,7 +237,7 @@ class TestStore:
         agent_id = new_id()
         await store.save(Payload(agent_id, usage=[{"input_tokens": 12}, {"input_tokens": 7}]))
         kind = await pool.fetchval(
-            "SELECT pg_typeof(usage)::text FROM evoca_agents WHERE agent_id = $1", agent_id
+            "SELECT pg_typeof(usage)::text FROM legion_agents WHERE agent_id = $1", agent_id
         )
         assert kind == "jsonb[]"
         assert (await store.get(agent_id)).usage == [{"input_tokens": 12}, {"input_tokens": 7}]
@@ -265,7 +265,7 @@ class TestStore:
         )
         await store.save(initial)
         await pool.execute(
-            "UPDATE evoca_agents SET updated_at = $2 WHERE agent_id = $1", agent_id, started_at
+            "UPDATE legion_agents SET updated_at = $2 WHERE agent_id = $1", agent_id, started_at
         )
         await store.save(Payload(agent_id, status="idle"))
 
@@ -273,7 +273,7 @@ class TestStore:
 
         assert await store.get(agent_id) == dataclasses.replace(initial, status="idle")
         updated_at = await pool.fetchval(
-            "SELECT updated_at FROM evoca_agents WHERE agent_id = $1", agent_id
+            "SELECT updated_at FROM legion_agents WHERE agent_id = $1", agent_id
         )
         assert updated_at > started_at
 
@@ -331,7 +331,7 @@ class TestStore:
     async def test_an_agent_persists_and_restarts_through_postgres(self, store, model):
         agent_id = new_id()
         model.answers(continue_with("x = 41"), reply("stored"))
-        agent = await evoca.start(
+        agent = await legion.start(
             MathAgent, store=store, agent_id=agent_id, binding_scope="conversation"
         )
         assert await agent.call("remember") == "stored"
@@ -347,7 +347,7 @@ class TestStore:
         ]
         assert payload.usage[0]["evals"] == 1
 
-        revived = await evoca.resume(agent_id, store=store, binding_scope="conversation")
+        revived = await legion.resume(agent_id, store=store, binding_scope="conversation")
         assert "42" in await revived.eval("x + 1")
 
     async def test_a_step_store_holds_the_checkpoint_before_the_next_request(self, pool, model):
@@ -364,7 +364,7 @@ class TestStore:
             return reply("done")
 
         model.answers(first, second)
-        agent = await evoca.start(MathAgent, store=step_store, agent_id=agent_id)
+        agent = await legion.start(MathAgent, store=step_store, agent_id=agent_id)
         assert await agent.call("compute") == "done"
 
         before, checkpoint = seen
@@ -451,7 +451,7 @@ class TestClaims:
         held, later = new_id(), new_id()
         assert await own_store.claim(held)
         backend = own_store._claims_connection.get_server_pid()
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             await pool.execute("SELECT pg_terminate_backend($1)", backend)
             await wait_until(lambda: own_store._claims_connection is None)
         assert "lost its claims on 1 agent ids" in caplog.text
@@ -495,7 +495,7 @@ class TestClaims:
         agent_id = new_id()
         assert await own_store.claim(agent_id)
         backend = own_store._claims_connection.get_server_pid()
-        monkeypatch.setattr("evoca.postgres._CLAIM_TIMEOUT", 1e-9)
+        monkeypatch.setattr("legion.postgres._CLAIM_TIMEOUT", 1e-9)
         await own_store.release(agent_id)
         monkeypatch.undo()
         assert own_store._claims_connection is None
@@ -521,16 +521,16 @@ class TestClaims:
             return reply("charged")
 
         model.answers_with(answer)
-        here = await evoca.start(MathAgent, store=own_store, agent_id=agent_id)
+        here = await legion.start(MathAgent, store=own_store, agent_id=agent_id)
         with another_process():
-            there = await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+            there = await legion.start(MathAgent, store=other_store, agent_id=agent_id)
         here.cast("charge it")
         await wait_until(lambda: len(model.requests) == 1)
         before = await own_store.get(agent_id)
         with pytest.raises(ClaimedElsewhere, match="another process is running a turn"):
             await there.call("charge it again")
         with another_process(), pytest.raises(ClaimedElsewhere):
-            await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+            await legion.start(MathAgent, store=other_store, agent_id=agent_id)
         assert await own_store.get(agent_id) == before
         assert there.running and [message.type for message in there.messages] == ["system"]
         release.set()
@@ -547,13 +547,13 @@ class TestRecoveryAcrossProcesses:
         await own_store.save(interrupted_row(agent_id))
         assert await other_store.claim(agent_id)
         with pytest.raises(NotRecoverable, match="another process"):
-            await evoca.recover(agent_id, store=own_store)
-        with caplog.at_level(logging.INFO, logger="evoca"):
-            assert await evoca.recover_interrupted([own_store], scan_limit=1) == []
+            await legion.recover(agent_id, store=own_store)
+        with caplog.at_level(logging.INFO, logger="legion"):
+            assert await legion.recover_interrupted([own_store], scan_limit=1) == []
         assert f"skipped recovering {agent_id!r}" in caplog.text
         await other_store.release(agent_id)
         with pytest.raises(NotRecoverable, match="no interrupted turn"):
-            await evoca.recover("bad\x00id", store=own_store)
+            await legion.recover("bad\x00id", store=own_store)
         assert model.requests == []
 
     async def test_recovery_skips_a_turn_a_live_process_is_running(
@@ -568,11 +568,11 @@ class TestRecoveryAcrossProcesses:
 
         model.answers_with(answer)
         with another_process():
-            live = await evoca.start(MathAgent, store=other_store, agent_id=agent_id)
+            live = await legion.start(MathAgent, store=other_store, agent_id=agent_id)
         live.cast("charge it")
         await wait_until(lambda: len(model.requests) == 1)
         assert (await own_store.get(agent_id)).status == "running"
-        assert await evoca.recover_interrupted([own_store], scan_limit=10) == []
+        assert await legion.recover_interrupted([own_store], scan_limit=10) == []
         release.set()
         await live.stop()
         assert len(model.requests) == 1
@@ -588,13 +588,13 @@ class TestRecoveryAcrossProcesses:
             return reply("recovered")
 
         model.answers_with(answer)
-        recovery = asyncio.create_task(evoca.recover(agent_id, store=own_store))
+        recovery = asyncio.create_task(legion.recover(agent_id, store=own_store))
         await wait_until(lambda: len(model.requests) == 1)
         with another_process():
             with pytest.raises(ClaimedElsewhere):
-                await evoca.resume(agent_id, store=other_store)
+                await legion.resume(agent_id, store=other_store)
             with pytest.raises(ClaimedElsewhere):
-                await evoca.execute(MathAgent, "status?", store=other_store, agent_id=agent_id)
+                await legion.execute(MathAgent, "status?", store=other_store, agent_id=agent_id)
         release.set()
         await recovery
         assert len(model.requests) == 1
@@ -620,7 +620,7 @@ class TestRecoveryAcrossProcesses:
             await asyncio.sleep(30)
 
         model.answers(continue_with("1", total_tokens=7), hang)
-        recovery = asyncio.create_task(evoca.recover(agent_id, store=own_store))
+        recovery = asyncio.create_task(legion.recover(agent_id, store=own_store))
         await wait_until(lambda: len(model.requests) == 2)
         own_store.gate = asyncio.Event()
         recovery.cancel()
@@ -635,7 +635,7 @@ class TestRecoveryAcrossProcesses:
 
         model.answers(reply("recovered"))
         with another_process():
-            await evoca.recover(agent_id, store=other_store)
+            await legion.recover(agent_id, store=other_store)
         assert (await own_store.get(agent_id)).status == "idle"
 
     async def test_a_pool_of_two_recovers_more_turns_at_once_than_it_has_connections(
@@ -657,7 +657,7 @@ class TestRecoveryAcrossProcesses:
         model.answers_with(answer)
         try:
             async with asyncio.timeout(10):
-                recovered = await evoca.recover_interrupted(
+                recovered = await legion.recover_interrupted(
                     [own_store], scan_limit=10, concurrency=3
                 )
             assert sorted(recovered) == sorted(agent_ids)
@@ -682,7 +682,7 @@ class TestRecoveryAcrossProcesses:
         async def handler():
             async with small.acquire() as connection, connection.transaction():
                 await connection.execute("SELECT 1")
-                agent = await evoca.start(MathAgent, store=own_store, agent_id=agent_ids[0])
+                agent = await legion.start(MathAgent, store=own_store, agent_id=agent_ids[0])
                 answer = await agent.call("next question")
                 await agent.stop()
                 return answer
@@ -690,7 +690,7 @@ class TestRecoveryAcrossProcesses:
         try:
             async with asyncio.timeout(10):
                 recovery = asyncio.create_task(
-                    evoca.recover_interrupted([own_store], scan_limit=10, concurrency=3)
+                    legion.recover_interrupted([own_store], scan_limit=10, concurrency=3)
                 )
                 await wait_until(lambda: len(model.requests) == 3)
                 assert await handler() == "answer to next question"
@@ -919,7 +919,7 @@ class TestRateLimiter:
         import json
 
         count = await pool.fetchval(
-            "SELECT count(*) FROM evoca_agents WHERE ratelimit_metadata @> $1::jsonb",
+            "SELECT count(*) FROM legion_agents WHERE ratelimit_metadata @> $1::jsonb",
             json.dumps(identities["ip"]),
         )
         assert count == 1
@@ -942,11 +942,11 @@ class TestRateLimiter:
         agent_id = new_id()
         await limiter.enforce(agent_id, [Rule(identities["ip"], policy())])
         started = await pool.fetchval(
-            "SELECT started_at FROM evoca_agents WHERE agent_id = $1", agent_id
+            "SELECT started_at FROM legion_agents WHERE agent_id = $1", agent_id
         )
         await limiter.enforce(agent_id, [Rule(identities["other_ip"], policy())])
         assert started == await pool.fetchval(
-            "SELECT started_at FROM evoca_agents WHERE agent_id = $1", agent_id
+            "SELECT started_at FROM legion_agents WHERE agent_id = $1", agent_id
         )
         await limiter.enforce(new_id(), [Rule(identities["ip"], policy(max_agents=1))])
         await denied(limiter, new_id(), [Rule(identities["other_ip"], policy(max_agents=1))])
@@ -954,7 +954,7 @@ class TestRateLimiter:
 
 class TestRunningAgents:
     async def live_agent(self, store):
-        return await evoca.start(MathAgent, store=store, agent_id=new_id())
+        return await legion.start(MathAgent, store=store, agent_id=new_id())
 
     async def test_allows_exactly_max_running_agents_live_agents(self, limiter, store, identities):
         rules = [Rule(identities["ip"], policy(max_running_agents=2))]
@@ -983,7 +983,7 @@ class TestRunningAgents:
     ):
         long_turn = await self.live_agent(store)
         await pool.execute(
-            "UPDATE evoca_agents SET status = 'running', ratelimit_metadata = $2::jsonb, "
+            "UPDATE legion_agents SET status = 'running', ratelimit_metadata = $2::jsonb, "
             "started_at = $3, updated_at = $3 WHERE agent_id = $1",
             long_turn.agent_id,
             __import__("json").dumps(identities["ip"]),
@@ -1027,32 +1027,32 @@ class TestAgentsUnderPostgresLimits:
             limits = RateLimit(
                 limiter=limiter, rules=[Rule(identities["ip"], policy(**{limit: 1}))]
             )
-            for wrong in (None, evoca.InMemoryStore(), other_table_store):
+            for wrong in (None, legion.InMemoryStore(), other_table_store):
                 with pytest.raises(
                     ValueError, match="need the agent's store to be the limiter's store"
                 ):
-                    await evoca.start(MathAgent, store=wrong, rate_limit=limits)
+                    await legion.start(MathAgent, store=wrong, rate_limit=limits)
         limits = RateLimit(limiter=limiter, rules=[Rule(identities["ip"], policy(max_evals=1))])
-        await evoca.start(MathAgent, store=store, rate_limit=limits)
+        await legion.start(MathAgent, store=store, rate_limit=limits)
 
     async def test_max_agents_needs_no_store(self, limiter, identities):
         limits = RateLimit(limiter=limiter, rules=[Rule(identities["ip"], policy(max_agents=1))])
-        await evoca.start(MathAgent, rate_limit=limits)
+        await legion.start(MathAgent, rate_limit=limits)
         with pytest.raises(RateLimited):
-            await evoca.start(MathAgent, rate_limit=limits)
+            await legion.start(MathAgent, rate_limit=limits)
 
     async def test_token_and_eval_limits_need_usage_tracking(self, limiter, store, identities):
-        evoca.configure(track_usage=False)
+        legion.configure(track_usage=False)
         limits = RateLimit(limiter=limiter, rules=[Rule(identities["ip"], policy(max_evals=1))])
         with pytest.raises(ValueError, match="need usage tracking"):
-            await evoca.start(MathAgent, store=store, rate_limit=limits)
+            await legion.start(MathAgent, store=store, rate_limit=limits)
 
     async def test_evals_land_in_the_store_and_count_towards_max_evals(
         self, limiter, store, identities
     ):
         agent_id = new_id()
         limits = RateLimit(limiter=limiter, rules=[Rule(identities["ip"], policy(max_evals=2))])
-        agent = await evoca.start(MathAgent, store=store, agent_id=agent_id, rate_limit=limits)
+        agent = await legion.start(MathAgent, store=store, agent_id=agent_id, rate_limit=limits)
         first = await agent.eval("1 + 1")
         await agent.eval("2 + 2")
         with pytest.raises(RateLimited) as raised:
@@ -1079,8 +1079,8 @@ class TestAgentsUnderPostgresLimits:
         limits = RateLimit(
             limiter=limiter, rules=[Rule(identities["ip"], policy(max_running_agents=1))]
         )
-        first = await evoca.start(MathAgent, store=store, agent_id=new_id(), rate_limit=limits)
-        second = await evoca.start(MathAgent, store=store, agent_id=new_id(), rate_limit=limits)
+        first = await legion.start(MathAgent, store=store, agent_id=new_id(), rate_limit=limits)
+        second = await legion.start(MathAgent, store=store, agent_id=new_id(), rate_limit=limits)
         first.cast("hold the slot")
         while not model.requests:
             await asyncio.sleep(0.005)

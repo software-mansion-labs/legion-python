@@ -18,8 +18,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.auth.provider import AccessToken
 
-import evoca
-from evoca import (
+import legion
+from legion import (
     Agent,
     AgentTool,
     EvalError,
@@ -30,8 +30,8 @@ from evoca import (
     Rule,
     Tool,
 )
-from evoca.mcp import MCPServer, SessionContext, _EvaluationSlots, _Slot
-from evoca.sandbox import PythonSandbox
+from legion.mcp import MCPServer, SessionContext, _EvaluationSlots, _Slot
+from legion.sandbox import PythonSandbox
 from tests.support import (
     ClaimingStore,
     LocalTool,
@@ -248,20 +248,20 @@ class TestWhatTheHostReads:
         assert "Variables do not persist between calls." in configured.repl_description
 
     def test_the_default_texts_fit_what_claude_code_reads(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             server = math_server()
         assert caplog.text == ""
         assert len(server.instructions) < 2048 and len(server.repl_description) < 2048
 
     def test_oversize_instructions_draw_a_warning_naming_what_is_lost(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             MCPServer(VerboseAgent, name="verbose", version="1")
         assert "verbose: server instructions are" in caplog.text
         assert "cap them at 2048" in caplog.text and "stop reading after" in caplog.text
         assert "drops the sections: Available Tools" in caplog.text
 
     def test_a_roomy_or_absent_budget_is_quiet(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             MCPServer(VerboseAgent, name="roomy", version="1", instructions_budget=100_000)
             MCPServer(VerboseAgent, name="unchecked", version="1", instructions_budget=None)
         assert caplog.text == ""
@@ -301,16 +301,16 @@ class TestHelp:
     async def test_is_a_span_naming_the_tool_and_the_agent_once_there_is_one(self, events):
         server = math_server()
         await server.help("MathTool", session("session-9"))
-        start = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.start")
+        start = next(metadata for name, _, metadata in events if name == "legion.mcp.call.start")
         assert start["agent"] is MathAgent and start["agent_id"] is None
         assert (start["session_id"], start["tool"]) == ("session-9", "MathTool")
-        stop = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.stop")
+        stop = next(metadata for name, _, metadata in events if name == "legion.mcp.call.stop")
         assert stop["success"] is True
 
         events.clear()
         named = user_server(RecordingStore())
         await named.help(None, session(**{"x-user": "alice"}))
-        start = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.start")
+        start = next(metadata for name, _, metadata in events if name == "legion.mcp.call.start")
         assert (start["agent_id"], start["tool"]) == ("mcp:user:alice", None)
 
 
@@ -333,7 +333,7 @@ class TestToolsLeftOut:
 
     async def test_an_agent_started_elsewhere_serves_mcp_calls_without_them_and_keeps_them(self):
         store = RecordingStore()
-        agent = await evoca.start(DelegatingAgent, store=store, agent_id="mcp:user:preset")
+        agent = await legion.start(DelegatingAgent, store=store, agent_id="mcp:user:preset")
         server = MCPServer(
             DelegatingAgent,
             name="preset",
@@ -398,11 +398,11 @@ class TestAnonymousSessions:
         server = math_server(session=lambda context: {"store": SlowStore()})
         await asyncio.gather(*(server.repl(f"x{index} = {index}", session()) for index in range(3)))
         assert "```\n3\n```" in await server.repl("x0 + x1 + x2", session())
-        assert len(evoca.agent._agents) == 1
+        assert len(legion.agent._agents) == 1
 
     async def test_anonymous_agents_are_saved_only_to_a_store_session_names(self):
         configured = RecordingStore()
-        evoca.configure(store=configured)
+        legion.configure(store=configured)
         await math_server().repl("x = 1", session("first"))
         assert configured.writes == []
         named = RecordingStore()
@@ -410,7 +410,7 @@ class TestAnonymousSessions:
         assert named.writes and configured.writes == []
 
     async def test_usage_limits_on_an_anonymous_agent_need_the_limiters_store(self):
-        limiter = evoca.InMemoryRateLimiter()
+        limiter = legion.InMemoryRateLimiter()
         rule = Rule({"ip": "203.0.113.42"}, Policy(window_seconds=60, max_evals=1))
 
         def pick(context, store=None):
@@ -528,7 +528,7 @@ class TestAnonymousSessions:
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", sessionless)
         await asyncio.sleep(0.05)
-        assert evoca.agent._agents == {}
+        assert legion.agent._agents == {}
 
     async def test_stdio_has_one_caller_and_one_agent(self):
         server = math_server()
@@ -536,7 +536,7 @@ class TestAnonymousSessions:
         assert "```\n1\n```" in await server.repl("x")
         await server.end_session(None)
         await asyncio.sleep(0.05)
-        assert evoca.agent._agents == {}
+        assert legion.agent._agents == {}
 
     async def test_every_call_is_a_span_naming_the_session_and_the_agent(self, events):
         server = math_server()
@@ -545,7 +545,7 @@ class TestAnonymousSessions:
             await server.repl("1 +", session("session-7"))
         agent_id = server.anonymous_agent("session-7").agent_id
         spans = [
-            (name, metadata) for name, _, metadata in events if name.startswith("evoca.mcp.call")
+            (name, metadata) for name, _, metadata in events if name.startswith("legion.mcp.call")
         ]
         assert [name.rsplit(".", 1)[-1] for name, _ in spans] == ["start", "stop", "start", "stop"]
         first_start, first_stop, _, second_stop = (metadata for _, metadata in spans)
@@ -575,7 +575,7 @@ class TestAnonymousSessions:
             EvalError, match=r"Rate limit exceeded \(max_evals\)\. Try again later\."
         ):
             await server.repl("1", session())
-        assert server.anonymous_agent("session-1") is None and evoca.agent._agents == {}
+        assert server.anonymous_agent("session-1") is None and legion.agent._agents == {}
 
 
 class TestEvaluationSlots:
@@ -602,7 +602,7 @@ class TestNamedSessions:
         assert "42" in await server.repl("x + 2", session("second-host", **{"x-user": "alice"}))
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", session("third-host", **{"x-user": "bob"}))
-        assert evoca.lookup("mcp:user:alice") is not evoca.lookup("mcp:user:bob")
+        assert legion.lookup("mcp:user:alice") is not legion.lookup("mcp:user:bob")
 
     async def test_every_call_is_saved_as_a_step_of_the_users_conversation(self):
         store = RecordingStore()
@@ -708,10 +708,10 @@ class TestNamedSessions:
             }
         )
         await server.repl("x = 41", session())
-        first = evoca.lookup("mcp:user:short")
+        first = legion.lookup("mcp:user:short")
         await asyncio.wait_for(first.wait(), 1)
         assert "42" in await server.repl("x + 1", session())
-        assert evoca.lookup("mcp:user:short") is not first
+        assert legion.lookup("mcp:user:short") is not first
 
     async def test_a_step_that_cannot_be_saved_is_an_error_and_is_forgotten(self):
         store = RecordingStore()
@@ -730,11 +730,11 @@ class TestNamedSessions:
         server = user_server(RecordingStore())
         await server.repl("1", session(**{"x-user": "erin"}))
         await server.end_session("session-1")
-        assert evoca.lookup("mcp:user:erin").running
+        assert legion.lookup("mcp:user:erin").running
 
     async def test_a_named_agent_of_another_class_refuses_calls(self):
         store = RecordingStore()
-        await evoca.start(VaultAgent, store=store, agent_id="mcp:user:preset")
+        await legion.start(VaultAgent, store=store, agent_id="mcp:user:preset")
         server = math_server(
             session=lambda context: {"store": store, "agent_id": "mcp:user:preset"}
         )
@@ -745,7 +745,7 @@ class TestNamedSessions:
 
     async def test_a_stored_conversation_of_another_class_is_not_taken_over(self):
         store = RecordingStore()
-        agent = await evoca.start(VaultAgent, store=store, agent_id="mcp:user:preset")
+        agent = await legion.start(VaultAgent, store=store, agent_id="mcp:user:preset")
         await agent.eval("secret = 42")
         await agent.stop()
         server = math_server(
@@ -761,7 +761,7 @@ class TestNamedSessions:
         server = math_server(session=lambda context: {"store": store, "agent_id": "mcp:user:busy"})
         with pytest.raises(EvalError, match="Another process is running a turn"):
             await server.repl("1", session())
-        assert store.writes == [] and evoca.lookup("mcp:user:busy") is None
+        assert store.writes == [] and legion.lookup("mcp:user:busy") is None
 
     async def test_an_agent_keeps_the_last_40_messages_and_its_usage_follows_them(self):
         store = RecordingStore()
@@ -773,7 +773,7 @@ class TestNamedSessions:
         assert '"step = 5"' in state.messages[0].content
         usage = (await store.get("mcp:user:long")).usage
         assert [entry["message_index"] for entry in usage] == [None] * 5 + list(range(0, 40, 2))
-        assert len(evoca.lookup("mcp:user:long").messages) == 41
+        assert len(legion.lookup("mcp:user:long").messages) == 41
 
     async def test_variables_are_held_to_a_megabyte_unless_settings_say_otherwise(self):
         roomy = type(
@@ -787,7 +787,7 @@ class TestNamedSessions:
         assert "2000000" in await MCPServer(roomy, name="r", version="1").repl(big, session("a"))
         lifted = math_server(session=lambda context: {"max_bindings_bytes": 5_000_000})
         assert "2000000" in await lifted.repl(big, session("b"))
-        evoca.configure(max_bindings_bytes=5_000_000)
+        legion.configure(max_bindings_bytes=5_000_000)
         assert "2000000" in await math_server().repl(big, session("c"))
 
     def test_http_sessions_are_capped_at_100_unless_told_otherwise(self, monkeypatch):
@@ -952,7 +952,7 @@ class TestOverHttp:
             other = await second.call_tool("repl", {"code": "x"})
             assert other.is_error and "NameError" in text_of(other)
             assert len(server._anonymous) == 2
-        await wait_until(lambda: server._anonymous == {} and evoca.agent._agents == {})
+        await wait_until(lambda: server._anonymous == {} and legion.agent._agents == {})
 
     async def test_a_session_id_the_sdk_did_not_check_reaches_no_sessions_agent(self, serve):
         sessions = []
@@ -1048,7 +1048,7 @@ class TestOverHttp:
 
     async def test_serving_without_a_token_verifier_warns_once(self, caplog):
         server = math_server()
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             server.streamable_http_app()
             server.streamable_http_app()
         assert caplog.text.count("without a token_verifier") == 1

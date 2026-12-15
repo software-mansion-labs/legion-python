@@ -23,12 +23,12 @@ class Config:
     """How an agent runs. Durations are seconds; `None` lifts a limit.
 
     An agent's effective config is these defaults, overridden by
-    `evoca.configure(...)`, then by the agent class's `config`, then by the
+    `legion.configure(...)`, then by the agent class's `config`, then by the
     keyword arguments given to `start` or `execute`.
     """
 
     model: str = DEFAULT_MODEL
-    """A `provider:model` string, resolved by `evoca.llm`."""
+    """A `provider:model` string, resolved by `legion.llm`."""
 
     max_iterations: int = 10
     """Code executions the model may make in one turn before it is cancelled. At least 1."""
@@ -40,7 +40,7 @@ class Config:
     """How long one model request may take. A request that runs out counts as a failed step."""
 
     sandbox: Sandbox = _PYTHON_SANDBOX
-    """Evaluates the code the agent writes; see `evoca.sandbox`."""
+    """Evaluates the code the agent writes; see `legion.sandbox`."""
 
     sandbox_timeout: float | None = 60.0
     """How long one code execution may take, tool calls included, before it is stopped."""
@@ -49,7 +49,7 @@ class Config:
     """Bytes the code of one execution may allocate before it is stopped."""
 
     eval_guard: EvalGuard | None = None
-    """Vets generated code before it runs; see `evoca.guard`."""
+    """Vets generated code before it runs; see `legion.guard`."""
 
     binding_scope: Literal["iteration", "turn", "conversation"] = "turn"
     """How long the variables of generated code live: one execution, one turn, or
@@ -95,7 +95,7 @@ _POSITIVE_OR_NONE = (
 
 @dataclass
 class Settings:
-    """Process-wide defaults, set with `evoca.configure`."""
+    """Process-wide defaults, set with `legion.configure`."""
 
     config: dict[str, Any] = dataclasses.field(default_factory=dict)
     store: Store | None = None
@@ -122,10 +122,10 @@ def configure(
     Keyword arguments named after `Config` fields become the defaults agents
     resolve their config from. The rest apply to every agent as they are:
 
-    - `store` - persists every agent's conversation; see `evoca.store`
+    - `store` - persists every agent's conversation; see `legion.store`
     - `track_usage` - whether token and evaluation usage is recorded (default `True`)
     - `rate_limiter`, `default_policy` - the limiter rules are enforced by, and
-      the policy of rules given without one; see `evoca.rate_limiter`
+      the policy of rules given without one; see `legion.rate_limiter`
 
     Each call replaces only what it names.
     """
