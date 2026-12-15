@@ -25,8 +25,8 @@ class Tool:
 
     Generated code calls public methods on a global named after the class:
     `OrdersTool.track(7)`, or `await OrdersTool.track(7)` for an `async def`.
-    Plain methods run in a worker thread, `async` ones on the event loop,
-    where the code can run several at once. Names starting with an underscore
+    Plain methods run on a pool of threads of Legion's own, `async` ones on
+    the event loop, where the code can run several at once. Names starting with an underscore
     are shown in the source and cannot be called. Anything a method returns
     can reach the model, so keep each tool a small facade that returns plain
     data.
@@ -51,7 +51,7 @@ class Tool:
             hook = cls.__dict__.get(name)
             if hook is not None and not _takes_only_self(hook):
                 raise TypeError(
-                    f"{cls.__qualname__}.{name} is taken as the tool's {name}: Evoca calls it "
+                    f"{cls.__qualname__}.{name} is taken as the tool's {name}: Legion calls it "
                     "without arguments and generated code cannot call it. Rename the method."
                 )
 
@@ -88,15 +88,26 @@ def describes_source(tool: Tool) -> bool:
 def functions(tool: Tool) -> dict[str, Callable[..., Any]]:
     """The methods generated code may call: public ones the tool's classes define."""
     found: dict[str, Callable[..., Any]] = {}
-    for tool_class in type(tool).__mro__:
-        if tool_class is Tool or tool_class is object:
-            continue
-        for name, attribute in vars(tool_class).items():
-            if name.startswith("_") or name in _RESERVED or name in found:
-                continue
-            if isinstance(attribute, (staticmethod, classmethod)) or inspect.isfunction(attribute):
-                found[name] = getattr(tool, name)
+    for tool_class in _defining_classes(type(tool)):
+        for name in _public_functions(tool_class):
+            found.setdefault(name, getattr(tool, name))
     return found
+
+
+def _defining_classes(tool_class: type) -> list[type]:
+    """The tool's class, then each base it takes callable methods from."""
+    bases = [base for base in tool_class.__mro__[1:] if base is not Tool and base is not object]
+    return [tool_class, *(base for base in bases if _public_functions(base))]
+
+
+def _public_functions(tool_class: type) -> list[str]:
+    return [
+        name
+        for name, attribute in vars(tool_class).items()
+        if not name.startswith("_")
+        and name not in _RESERVED
+        and (isinstance(attribute, (staticmethod, classmethod)) or inspect.isfunction(attribute))
+    ]
 
 
 def _takes_only_self(hook: Any) -> bool:
@@ -111,6 +122,10 @@ def _takes_only_self(hook: Any) -> bool:
 
 
 def _source(tool_class: type) -> str:
+    return "\n\n".join(_class_source(each) for each in _defining_classes(tool_class))
+
+
+def _class_source(tool_class: type) -> str:
     try:
         return textwrap.dedent(inspect.getsource(tool_class)).strip()
     except (OSError, TypeError):

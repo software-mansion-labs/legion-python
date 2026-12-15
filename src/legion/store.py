@@ -1,12 +1,12 @@
 """Persisting conversations across restarts.
 
-Evoca decides when to persist; a store decides where. Give an agent a store
+Legion decides when to persist; a store decides where. Give an agent a store
 and an id, and it continues the conversation saved under that id:
 
-    agent = await evoca.start(ChatAgent, store=store, agent_id="user_42:chat_7")
+    agent = await legion.start(ChatAgent, store=store, agent_id="user_42:chat_7")
 
 The system prompt is rebuilt on every start, so prompt and tool changes apply
-to restored conversations. `evoca.configure(store=...)` sets a store for
+to restored conversations. `legion.configure(store=...)` sets a store for
 every agent, and a sub-agent inherits its parent's.
 
 By default an agent saves after appending the user's message and again when
@@ -14,7 +14,7 @@ the turn completes, before the caller gets the answer, so an answer is a
 commit receipt. A store whose `persistence_frequency` is `"step"` is also
 saved after every eval result and recoverable error of a turn, with the
 position in the loop, so an interrupted turn can be finished later; see
-`evoca.resume` and `evoca.recover_interrupted`. Between the model
+`legion.resume` and `legion.recover_interrupted`. Between the model
 choosing to run code and the checkpoint that follows, a crash replays that
 code and its side effects.
 
@@ -23,20 +23,29 @@ chats per user keys by the chat. Leave it out and one is generated; read it
 back from `agent.agent_id`.
 
 `InMemoryStore` keeps conversations for the life of the process, which suits
-tests and development. `evoca.postgres.PostgresStore` keeps them in
+tests and development. `legion.postgres.PostgresStore` keeps them in
 Postgres. For anything else, implement the three methods of `Store`.
+
+A store is trusted: whoever can write its rows picks which of the agent
+classes defined in the process `resume` and recovery run, and the
+conversation they continue. Keep it where only the application writes. A
+row names a class, it never makes Legion import one, and a conversation that
+holds a message Legion never writes is refused when it is read. A
+conversation's size is not limited, as the store is trusted: one as large
+as the store keeps is saved and read back, up to 1 GB a row in Postgres.
 
 Usage is saved next to the conversation: one dict per model request, in
 order, holding what the provider reported plus `"at"` (milliseconds since the
 epoch), `"message_index"` (the position in the stored messages of the
 assistant message the request produced, or `None`) and `"evals": 1` when the
 request's action ran code. An `Agent.eval` call records `{"at", "evals": 1,
-"message_index"}` without tokens. `evoca.configure(track_usage=False)`
+"message_index"}` without tokens. `legion.configure(track_usage=False)`
 turns recording off.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import zlib
@@ -49,6 +58,9 @@ from .messages import Image, Message, Text
 
 Status = Literal["idle", "running"]
 PersistenceFrequency = Literal["turn", "step"]
+
+_STORED_TYPES = ("user", "assistant", "eval_result", "error")
+_PHASES = ("awaiting_llm", "completing")
 
 
 @dataclass(frozen=True)
@@ -90,12 +102,22 @@ class ConversationState:
         return bool(self.messages) and self.messages[-1].type == "user"
 
     def dumps(self) -> bytes:
-        """A compact, self-contained encoding for stores that keep bytes."""
+        """A compact, self-contained encoding for stores that keep bytes. CPU-bound
+        for a large conversation, so a store on the event loop runs it in a thread."""
         return zlib.compress(_codec.dumps(_state_to_plain(self)), 6)
 
     @classmethod
     def loads(cls, data: bytes) -> ConversationState:
-        return _state_from_plain(_codec.loads(zlib.decompress(data)))
+        """Reads what `dumps` wrote. Raises `ValueError` for anything it would not write.
+
+        Like `dumps`, it is CPU-bound for a large conversation, and its size is
+        not limited: the store is trusted.
+        """
+        inflater = zlib.decompressobj()
+        plain = inflater.decompress(data)
+        if not inflater.eof:
+            raise ValueError("the stored conversation is cut short")
+        return _state_from_plain(_codec.loads(plain))
 
 
 @dataclass(frozen=True)
@@ -132,7 +154,14 @@ class Store(Protocol):
     """Where conversations are kept. Implement these three methods.
 
     A store may also set `persistence_frequency = "step"` to be saved at every
-    step of a turn rather than at its start and end.
+    step of a turn rather than at its start and end. One that several
+    processes share may define two more async methods: `claim(agent_id)`,
+    returning whether this process got the id, and `release(agent_id)`,
+    giving one claim up. Legion holds a claim for every turn of the model and
+    while a start reads and saves the row, so turns that would overlap across
+    processes fail with `ClaimedElsewhere`, and recovery skips turns a live
+    process is running. Without them, turns and recovery are kept apart
+    within one process only. See `legion.postgres.PostgresStore.claim`.
     """
 
     async def get(self, agent_id: str) -> Payload | None:
@@ -196,14 +225,28 @@ def _state_to_plain(state: ConversationState) -> dict[str, Any]:
     }
 
 
-def _state_from_plain(plain: Mapping[str, Any]) -> ConversationState:
-    executor_state = plain.get("executor_state")
+def _state_from_plain(plain: Any) -> ConversationState:
+    if not isinstance(plain, Mapping) or not isinstance(plain.get("messages", []), list):
+        raise ValueError(f"not a stored conversation: {type(plain).__name__}")
     return ConversationState(
         messages=tuple(_message_from_plain(message) for message in plain.get("messages", [])),
         bindings=plain.get("bindings"),
         base_bindings=plain.get("base_bindings"),
-        executor_state=ExecutorState(**executor_state) if executor_state else None,
+        executor_state=_executor_state_from_plain(plain.get("executor_state")),
     )
+
+
+def _executor_state_from_plain(plain: Any) -> ExecutorState | None:
+    if plain is None:
+        return None
+    if (
+        isinstance(plain, Mapping)
+        and set(plain) == {"phase", "iteration", "retries"}
+        and plain["phase"] in _PHASES
+        and all(_count(plain[name]) for name in ("iteration", "retries"))
+    ):
+        return ExecutorState(plain["phase"], plain["iteration"], plain["retries"])
+    raise ValueError(f"not a stored checkpoint: {plain!r}"[:200])
 
 
 def _message_to_plain(message: Message) -> dict[str, Any]:
@@ -218,8 +261,35 @@ def _message_to_plain(message: Message) -> dict[str, Any]:
     return {"type": message.type, "content": content, "at": message.at}
 
 
-def _message_from_plain(plain: Mapping[str, Any]) -> Message:
-    content = plain["content"]
-    if not isinstance(content, str):
-        content = tuple(Text(part["text"]) if "text" in part else Image(**part) for part in content)
+def _message_from_plain(plain: Any) -> Message:
+    if (
+        not isinstance(plain, Mapping)
+        or plain.get("type") not in _STORED_TYPES
+        or not _count(plain.get("at"))
+    ):
+        raise ValueError(f"not a stored message: {plain!r}"[:200])
+    content = plain.get("content")
+    if isinstance(content, list):
+        content = tuple(_part_from_plain(part) for part in content)
+    elif not isinstance(content, str):
+        raise ValueError(f"not a stored message: {plain!r}"[:200])
     return Message(type=plain["type"], content=content, at=plain["at"])
+
+
+def _part_from_plain(plain: Any) -> Text | Image:
+    if isinstance(plain, Mapping) and set(plain) == {"text"} and isinstance(plain["text"], str):
+        return Text(plain["text"])
+    if isinstance(plain, Mapping) and set(plain) == {"data", "media_type", "url"}:
+        data, media_type, url = plain["data"], plain["media_type"], plain["url"]
+        if (
+            isinstance(data, (bytes, type(None)))
+            and isinstance(media_type, (str, type(None)))
+            and isinstance(url, (str, type(None)))
+        ):
+            with contextlib.suppress(ValueError):
+                return Image(data=data, media_type=media_type, url=url)
+    raise ValueError(f"not a part of a stored message: {plain!r}"[:200])
+
+
+def _count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0

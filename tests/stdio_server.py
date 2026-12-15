@@ -2,7 +2,7 @@
 
 import asyncio
 
-from evoca.mcp import MCPServer
+from legion.mcp import MCPServer
 from tests.support import MathAgent
 
 if __name__ == "__main__":

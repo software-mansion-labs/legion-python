@@ -1,35 +1,35 @@
-"""Events Evoca emits while agents run, and a logger for them.
+"""Events Legion emits while agents run, and a logger for them.
 
 Handlers are called in the task that emits, with the event name, a dict of
 measurements and a dict of metadata:
 
     def handler(event: str, measurements: dict, metadata: dict) -> None: ...
 
-    telemetry.attach("my-metrics", ["evoca.llm.request.stop"], handler)
+    telemetry.attach("my-metrics", ["legion.llm.request.stop"], handler)
 
 Every event carries `agent_id`, and `parent_agent_id` for a sub-agent, when it
 is emitted inside an agent.
 
 Agent lifecycle
-  - `evoca.agent.started`, `evoca.agent.stopped` - metadata `agent` (the class)
+  - `legion.agent.started`, `legion.agent.stopped` - metadata `agent` (the class)
 
 Spans. Each emits `.start`, then `.stop` or `.exception`; `.stop` and
 `.exception` measure `duration` in seconds, and `.exception` adds `error`.
-  - `evoca.agent.message` - one turn. Metadata `agent`, `message`; stop adds
+  - `legion.agent.message` - one turn. Metadata `agent`, `message`; stop adds
     `iterations`, `status` (`"ok"` or `"cancel"`), `result` and `bindings`
-  - `evoca.iteration` - one step of a turn. Metadata `agent`, `iteration`;
+  - `legion.iteration` - one step of a turn. Metadata `agent`, `iteration`;
     stop adds `action`
-  - `evoca.llm.request` - metadata `agent`, `model`, `message_count`,
+  - `legion.llm.request` - metadata `agent`, `model`, `message_count`,
     `iteration`; stop adds `object` or `error`, and `usage` when a response
     was received
-  - `evoca.sandbox.eval` - metadata `agent`, `code`; stop adds `success` and
+  - `legion.sandbox.eval` - metadata `agent`, `code`; stop adds `success` and
     `result` or `error`
-  - `evoca.mcp.call` - one `repl` or `help` call of an MCP server. Metadata
+  - `legion.mcp.call` - one `repl` or `help` call of an MCP server. Metadata
     `agent`, `session_id`, and `code` or `tool`; stop adds `success` and `error`
 
 Single events
-  - `evoca.eval_guard.denied` - metadata `agent`, `guard`, `code`, `reason`
-  - `evoca.rate_limit.exceeded` - metadata `agent`, `identity`, `policy`,
+  - `legion.eval_guard.denied` - metadata `agent`, `guard`, `code`, `reason`
+  - `legion.rate_limit.exceeded` - metadata `agent`, `identity`, `policy`,
     `usage`, `violations`
 """
 
@@ -43,17 +43,17 @@ from typing import Any, Literal
 
 Handler = Callable[[str, dict[str, Any], dict[str, Any]], None]
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 _handlers: dict[str, tuple[frozenset[str], Handler]] = {}
 
-_DEFAULT_LOGGER = "evoca-default-logger"
+_DEFAULT_LOGGER = "legion-default-logger"
 _CATEGORIES = {
-    "agent": ["evoca.agent.started", "evoca.agent.stopped"],
-    "message": ["evoca.agent.message"],
-    "iteration": ["evoca.iteration"],
-    "llm": ["evoca.llm.request"],
-    "sandbox": ["evoca.sandbox.eval"],
-    "mcp": ["evoca.mcp.call"],
+    "agent": ["legion.agent.started", "legion.agent.stopped"],
+    "message": ["legion.agent.message"],
+    "iteration": ["legion.iteration"],
+    "llm": ["legion.llm.request"],
+    "sandbox": ["legion.sandbox.eval"],
+    "mcp": ["legion.mcp.call"],
 }
 _LIFECYCLE = {"agent"}
 
@@ -103,7 +103,7 @@ def span(event: str, metadata: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
 def attach_default_logger(
     *, level: int = logging.INFO, events: Literal["all"] | Iterable[Category] = "all"
 ) -> None:
-    """Logs events to the `evoca` logger in a readable form.
+    """Logs events to the `legion` logger in a readable form.
 
     It logs the full code of every evaluation and the first 80 characters of
     each message, so user data can end up in your logs. `events` narrows the
@@ -151,7 +151,7 @@ def _with_agent_ids(metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _describe(event: str, measurements: dict[str, Any], metadata: dict[str, Any]) -> str:
-    name = event.removeprefix("evoca.")
+    name = event.removeprefix("legion.")
     agent = getattr(metadata.get("agent"), "__name__", "")
     duration = measurements.get("duration")
     took = f" {duration * 1000:.0f}ms" if duration is not None else ""

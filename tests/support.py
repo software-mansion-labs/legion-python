@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from evoca import Agent, Tool, vault
+from legion import Agent, Tool, vault
 
 
 class MathTool(Tool):
@@ -67,6 +67,20 @@ class VaultTool(Tool):
         return vault.get("token")
 
 
+class ChargeTool(Tool):
+    """Charges an order: a side effect that must happen once."""
+
+    def charge(self):
+        print("charged", flush=True)
+        return "charged"
+
+
+class ChargeAgent(Agent):
+    """An agent whose turn charges an order."""
+
+    tools = [ChargeTool]
+
+
 class MathAgent(Agent):
     """An agent that does math."""
 
@@ -87,7 +101,7 @@ class RecordingStore:
     """An in-memory store that remembers every payload it was given."""
 
     def __init__(self, persistence_frequency="turn"):
-        from evoca import InMemoryStore
+        from legion import InMemoryStore
 
         self.persistence_frequency = persistence_frequency
         self.inner = InMemoryStore()
@@ -125,3 +139,35 @@ async def wait_until(condition, timeout=2.0):
         if time.monotonic() > deadline:
             raise AssertionError("condition was not met in time")
         await asyncio.sleep(0.005)
+
+
+class ClaimingStore(RecordingStore):
+    """A recording store that claims ids as a store shared by processes does. Ids in
+    `elsewhere` are held by another process; `events` records claims, releases and
+    the status of every save, in order."""
+
+    def __init__(self, persistence_frequency="turn"):
+        super().__init__(persistence_frequency)
+        self.held = {}
+        self.elsewhere = set()
+        self.events = []
+        self.claim_gate = None
+
+    async def claim(self, agent_id):
+        if self.claim_gate is not None:
+            await self.claim_gate.wait()
+        if agent_id in self.elsewhere:
+            return False
+        self.held[agent_id] = self.held.get(agent_id, 0) + 1
+        self.events.append("claim")
+        return True
+
+    async def release(self, agent_id):
+        self.held[agent_id] -= 1
+        if not self.held[agent_id]:
+            del self.held[agent_id]
+        self.events.append("release")
+
+    async def save(self, payload):
+        await super().save(payload)
+        self.events.append(f"save {payload.status}")

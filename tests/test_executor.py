@@ -6,11 +6,19 @@ import json
 
 import pytest
 
-import evoca
-from evoca import Agent, MaxIterationsReached, MaxRetriesReached, executor
-from evoca.guard import ALLOW, Deny
-from evoca.llm import Completion
-from evoca.messages import Message
+import legion
+from legion import (
+    Agent,
+    InMemoryStore,
+    MaxIterationsReached,
+    MaxRetriesReached,
+    _schema,
+    executor,
+    llm,
+)
+from legion.guard import ALLOW, Deny
+from legion.llm import Completion
+from legion.messages import Message
 from tests.conftest import continue_with, reply, run_code
 from tests.support import MathAgent
 
@@ -59,7 +67,7 @@ class DeeplyNestedAgent(Agent):
 
 async def run_turn(agent_class, task, checkpoint=None, **options):
     """Runs the executor directly, the way an agent does for one turn."""
-    agent = await evoca.start(agent_class, **options)
+    agent = await legion.start(agent_class, **options)
     messages = [Message("system", "system"), Message("user", task)]
     return await executor.run(agent, messages, None, None, checkpoint)
 
@@ -67,26 +75,26 @@ async def run_turn(agent_class, task, checkpoint=None, **options):
 class TestActions:
     async def test_return_gives_the_result(self, model):
         model.answers(reply("42"))
-        assert await evoca.execute(MathAgent, "what is 42?") == "42"
+        assert await legion.execute(MathAgent, "what is 42?") == "42"
 
     async def test_done_gives_none(self, model):
         model.answers({"action": "done", "code": "", "result": ""})
-        assert await evoca.execute(MathAgent, "nothing") is None
+        assert await legion.execute(MathAgent, "nothing") is None
 
     async def test_eval_and_complete_runs_code_and_returns_its_value(self, model):
         model.answers(run_code("1 + 1"))
-        assert await evoca.execute(MathAgent, "add") == 2
+        assert await legion.execute(MathAgent, "add") == 2
 
     async def test_eval_and_continue_chains_into_the_next_iteration(self, model):
         model.answers(continue_with("x = 10"), run_code("x * 2"))
-        assert await evoca.execute(MathAgent, "compute") == 20
+        assert await legion.execute(MathAgent, "compute") == 20
 
     async def test_the_model_is_told_the_result_and_the_variables(self, model):
         model.answers(
             continue_with("total = MathTool.random_add(1, 2)\nprint('added')"),
             run_code("total + 1"),
         )
-        assert await evoca.execute(MathAgent, "add") == 984
+        assert await legion.execute(MathAgent, "add") == 984
 
         fed_back = model.requests[1]["messages"][-1]
         assert fed_back.type == "eval_result"
@@ -98,14 +106,14 @@ class TestActions:
     async def test_cancels_after_max_iterations(self, model):
         model.answers_with(lambda messages: continue_with("1"))
         with pytest.raises(MaxIterationsReached) as raised:
-            await evoca.execute(MathAgent, "loop forever")
+            await legion.execute(MathAgent, "loop forever")
         assert raised.value.reason == "reached_max_iterations"
         assert len(model.requests) == 10
 
     async def test_retries_failing_code_and_cancels_after_max_retries(self, model):
         model.answers_with(lambda messages: run_code("raise ValueError('boom')"))
         with pytest.raises(MaxRetriesReached):
-            await evoca.execute(MathAgent, "fail")
+            await legion.execute(MathAgent, "fail")
         assert len(model.requests) == 4
 
         told = model.requests[1]["messages"][-1]
@@ -116,7 +124,7 @@ class TestActions:
 
     async def test_a_guard_denial_stops_the_code_and_reaches_the_model(self, model):
         model.answers(run_code("1 + 1"), run_code("21 * 2"))
-        assert await evoca.execute(MathAgent, "add things", eval_guard=NoArithmetic()) == 42
+        assert await legion.execute(MathAgent, "add things", eval_guard=NoArithmetic()) == 42
         told = model.requests[1]["messages"][-1].content
         assert "refused by NoArithmetic: addition is off limits here" in told
 
@@ -142,24 +150,61 @@ class TestActions:
             await asyncio.sleep(30)
 
         model.answers(never, reply("recovered"))
-        assert await evoca.execute(MathAgent, "wait", llm_timeout=0.05) == "recovered"
+        assert await legion.execute(MathAgent, "wait", llm_timeout=0.05) == "recovered"
         assert "LLM request failed: TimeoutError" in model.requests[1]["messages"][-1].content
 
     async def test_a_disallowed_action_is_retried_without_running_its_code(self, model):
         model.answers(run_code("MathTool.random_add(1, 1)"), reply("answer"))
-        assert await evoca.execute(ReturnOnlyAgent, "do something") == "answer"
+        assert await legion.execute(ReturnOnlyAgent, "do something") == "answer"
         told = model.requests[1]["messages"][-1].content
         assert "Action 'eval_and_complete' is not allowed for ReturnOnlyAgent" in told
 
     async def test_an_eval_action_without_code_is_an_error(self, model):
         model.answers({"action": "eval_and_complete", "code": "", "result": ""}, reply("ok"))
-        assert await evoca.execute(MathAgent, "nothing to run") == "ok"
+        assert await legion.execute(MathAgent, "nothing to run") == "ok"
         assert "Unexpected action" in model.requests[1]["messages"][-1].content
 
     async def test_code_that_is_not_valid_python_is_fed_back(self, model):
         model.answers(run_code("return 1 +"), reply("fixed"))
-        assert await evoca.execute(MathAgent, "add") == "fixed"
+        assert await legion.execute(MathAgent, "add") == "fixed"
         assert "SyntaxError" in model.requests[1]["messages"][-1].content
+
+
+class TestConfigurationErrors:
+    async def test_an_unknown_provider_fails_the_call_and_leaves_no_trace(self):
+        store = InMemoryStore()
+        agent = await legion.start(MathAgent, model="opneai:gpt-4o", store=store)
+        with pytest.raises(LookupError, match="no model provider named 'opneai'"):
+            await agent.call("hi")
+        assert agent.running and [message.type for message in agent.messages] == ["system"]
+        saved = await store.get(agent.agent_id)
+        assert saved is None or saved.conversation_state is None
+
+    async def test_a_model_string_without_a_provider_fails_at_once(self):
+        with pytest.raises(ValueError, match="provider:model"):
+            await legion.execute(MathAgent, "hi", model="gpt-4o")
+
+    async def test_a_provider_without_credentials_fails_at_once(self, monkeypatch):
+        pytest.importorskip("openai")
+        for name in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_BASE_URL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.delitem(llm._providers, "openai", raising=False)
+        with pytest.raises(Exception, match="api_key") as raised:
+            await legion.execute(MathAgent, "hi", model="openai:gpt-4o")
+        assert not isinstance(raised.value, MaxRetriesReached)
+
+    async def test_a_resumed_turn_checks_the_model_before_its_first_request(self):
+        agent = await legion.start(MathAgent, model="opneai:gpt-4o")
+        messages = [Message("system", "system"), Message("user", "hi")]
+        with pytest.raises(LookupError):
+            await executor.run(agent, messages, None, None, None)
+
+    async def test_running_out_of_retries_names_the_last_failed_request(self, model):
+        model.answers(RuntimeError("Error code: 401 - invalid api key"))
+        with pytest.raises(MaxRetriesReached) as raised:
+            await legion.execute(MathAgent, "hi", max_retries=0)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert "401" in str(raised.value.__cause__)
 
 
 class TestUsage:
@@ -205,7 +250,7 @@ class TestUsage:
     async def test_llm_request_telemetry_carries_the_usage(self, model, events):
         model.answers(Completion(None, {"total_tokens": 7}), reply("recovered", total_tokens=11))
         await run_turn(MathAgent, "recover")
-        stops = [metadata for name, _, metadata in events if name == "evoca.llm.request.stop"]
+        stops = [metadata for name, _, metadata in events if name == "legion.llm.request.stop"]
         assert stops[0]["usage"]["message_index"] is None and "error" in stops[0]
         assert stops[1]["object"]["action"] == "return"
         assert stops[1]["usage"]["message_index"] == stops[1]["message_count"]
@@ -269,9 +314,9 @@ class TestCheckpoints:
         assert len(model.requests) == 1
 
     async def test_a_completing_checkpoint_finishes_without_a_request(self, model):
-        from evoca.store import ExecutorState
+        from legion.store import ExecutorState
 
-        agent = await evoca.start(MathAgent)
+        agent = await legion.start(MathAgent)
         messages = [Message("system", "system"), Message("user", "compute")]
         turn = await executor.run(agent, messages, None, ExecutorState("completing", 1, 0))
         assert turn.value is None and turn.cancelled is None
@@ -288,29 +333,121 @@ class TestMessageLength:
             message for message in turn.messages if message.type in ("eval_result", "error")
         ]
         assert [message.type for message in feedback] == ["eval_result", "error"]
+        assert "[... cut at 200 bytes; the value is larger ...]" in feedback[0].content
+        assert "[... truncated" in feedback[1].content
         for message in feedback:
-            assert "[... truncated" in message.content
             assert len(message.content) < 1000
 
 
+class TriageAgent(Agent):
+    """Triages a ticket."""
+
+    output_schema = {
+        "type": "object",
+        "properties": {"priority": {"type": "string", "enum": ["low", "high"]}},
+        "required": ["priority"],
+    }
+
+
 class TestSchema:
+    async def test_a_code_result_that_does_not_match_the_schema_is_retried(self, model):
+        model.answers(run_code("tickets = [3, 1]\nlen(tickets)"), run_code("{'priority': 'high'}"))
+        assert await legion.execute(TriageAgent, "triage #7") == {"priority": "high"}
+        told = model.requests[1]["messages"][-1]
+        assert told.type == "error"
+        assert told.content == (
+            "The result does not match the output schema: the result should be object, got 2. "
+            "Finish with one that does."
+        )
+
+    async def test_a_code_result_that_never_matches_runs_out_of_retries(self, model):
+        model.answers_with(lambda messages: run_code("{'priority': 'urgent'}"))
+        with pytest.raises(MaxRetriesReached):
+            await legion.execute(TriageAgent, "triage #7", max_retries=1)
+        told = model.requests[1]["messages"][-1]
+        assert "result['priority'] should be one of ['low', 'high'], got 'urgent'" in told.content
+
+    async def test_a_returned_result_the_provider_did_not_hold_to_the_schema_is_retried(
+        self, model
+    ):
+        model.answers(reply({"priority": 3}), reply({"priority": "low"}))
+        assert await legion.execute(TriageAgent, "triage #7") == {"priority": "low"}
+        assert len(model.requests) == 2
+        told = model.requests[1]["messages"][-1]
+        assert told.type == "error" and told.content.startswith(
+            "The result does not match the output schema: result['priority'] should be"
+        )
+        assert "Code execution failed" not in told.content
+
+    async def test_a_plain_text_agent_returns_the_code_value_as_it_is(self, model):
+        model.answers(run_code("[1, 2]"))
+        assert await legion.execute(MathAgent, "list") == [1, 2]
+
+    def test_the_schema_check_follows_json_schema(self):
+        assert (
+            _schema.mismatch(True, {"type": "integer"}) == "the result should be integer, got True"
+        )
+        assert _schema.mismatch(1, {"type": ["string", "null"]}) is not None
+        assert _schema.mismatch(None, {"type": ["string", "null"]}) is None
+        assert _schema.mismatch(1.5, {"type": "number"}) is None
+        assert _schema.mismatch(True, {"enum": [1]}) is not None
+        assert _schema.mismatch({}, {"type": "object", "required": ["id"]}) == (
+            "the result is missing 'id'"
+        )
+        closed = {"type": "object", "properties": {}, "additionalProperties": False}
+        assert (
+            _schema.mismatch({"extra": 1}, closed)
+            == "the result has 'extra', which the schema does not allow"
+        )
+        assert _schema.mismatch({"extra": 1}, {"type": "object", "properties": {}}) is None
+        patterned = {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "patternProperties": {"^x-": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        assert _schema.mismatch({"id": 1, "x-trace": "abc"}, patterned) is None
+        assert _schema.mismatch({"id": "one", "x-trace": "abc"}, patterned) == (
+            "result['id'] should be integer, got 'one'"
+        )
+        nested = {
+            "type": "array",
+            "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+        }
+        assert _schema.mismatch([{"id": 1}, {"id": "2"}], nested) == (
+            "result[1]['id'] should be integer, got '2'"
+        )
+        either = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+        assert _schema.mismatch(3, either) is None
+        assert (
+            _schema.mismatch([], either)
+            == "the result should match one of the anyOf schemas, got []"
+        )
+        defined = {
+            "$defs": {"tag": {"type": "string"}},
+            "type": "array",
+            "items": {"$ref": "#/$defs/tag"},
+        }
+        assert _schema.mismatch(["a", 2], defined) == "result[1] should be string, got 2"
+        assert _schema.mismatch("x", {"const": "x"}) is None
+
     async def test_a_structured_result_passes_through(self, model):
         model.answers(reply({"summary": "all good", "score": 95}))
-        assert await evoca.execute(StructuredOutputAgent, "evaluate") == {
+        assert await legion.execute(StructuredOutputAgent, "evaluate") == {
             "summary": "all good",
             "score": 95,
         }
 
     async def test_eval_and_complete_returns_the_code_value_not_the_result_field(self, model):
         model.answers(run_code('{"summary": "computed", "score": 42}'))
-        assert await evoca.execute(StructuredOutputAgent, "compute") == {
+        assert await legion.execute(StructuredOutputAgent, "compute") == {
             "summary": "computed",
             "score": 42,
         }
 
     async def test_the_schema_names_the_language_and_the_allowed_actions(self, model):
         model.answers(reply("ok"))
-        await evoca.execute(ReturnOnlyAgent, "hi")
+        await legion.execute(ReturnOnlyAgent, "hi")
         schema = model.requests[0]["schema"]
         assert schema["required"] == ["action", "code", "result"]
         assert schema["additionalProperties"] is False
@@ -320,7 +457,7 @@ class TestSchema:
 
     async def test_nested_objects_are_closed_for_strict_output(self, model):
         model.answers(reply({"data": {"name": "x"}, "items": []}))
-        await evoca.execute(DeeplyNestedAgent, "test")
+        await legion.execute(DeeplyNestedAgent, "test")
         result = model.requests[0]["schema"]["properties"]["result"]
         assert result["additionalProperties"] is False
         assert result["properties"]["data"]["additionalProperties"] is False
@@ -331,7 +468,7 @@ class TestSchema:
 
     async def test_the_assistant_message_is_the_action_as_json(self, model):
         model.answers(reply("42"))
-        agent = await evoca.start(MathAgent)
+        agent = await legion.start(MathAgent)
         await agent.call("what?")
         assert json.loads(agent.messages[-1].content) == {
             "action": "return",

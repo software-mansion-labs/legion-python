@@ -20,6 +20,8 @@ To add another language, implement `Sandbox` and select it with the
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import dataclasses
 import datetime
 import decimal
@@ -28,6 +30,7 @@ import functools
 import inspect
 import logging
 import pathlib
+import sys
 import typing
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
@@ -56,11 +59,15 @@ MAX_CODE_BYTES = 64 * 1024
 DEFAULT_MAX_MEMORY = 256_000_000
 
 _MAX_OUTPUT_CHARACTERS = 1_000_000
-_MAX_HOST_CALLS = 1_000_000_000
+_MAX_HOST_CALLS = 100_000
+_MAX_PENDING_CALLS = 1_000
 _KILL_GRACE_SECONDS = 5.0
 _LIST_NAMES = "[*locals()]"
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 _LOST_VARIABLES = "[The variables of earlier executions could not be restored and were dropped.]\n"
+# Plain tool methods get threads of their own, so tools that block cannot
+# starve the event loop's default executor, which DNS lookups share.
+_TOOL_THREADS = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="legion-tool")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -71,7 +78,8 @@ class Limits:
     """Wall-clock seconds for the whole evaluation, tool calls included."""
 
     max_memory: int | None = DEFAULT_MAX_MEMORY
-    """Bytes the code may allocate."""
+    """Bytes the code may allocate, and that the arguments of its pending
+    `async` tool calls may hold on the host."""
 
 
 @dataclass(frozen=True)
@@ -96,7 +104,7 @@ class Sandbox(Protocol):
 
     `bindings` is the state that persists between evaluations: an opaque value
     owned by the sandbox, made of text, numbers, lists, dicts and bytes so a
-    store can keep it. `None` always means a fresh state. Evoca threads it
+    store can keep it. `None` always means a fresh state. Legion threads it
     from one evaluation to the next without looking inside, beyond
     `binding_names`.
     """
@@ -185,6 +193,7 @@ class PythonSandbox:
         if limits.max_memory is not None:
             monty_limits["max_memory"] = limits.max_memory
         kill_after = None if limits.timeout is None else limits.timeout + _KILL_GRACE_SECONDS
+        drive = functools.partial(_drive, by_id=by_id, max_pending_bytes=limits.max_memory)
 
         deadline = asyncio.timeout(limits.timeout)
         try:
@@ -206,7 +215,7 @@ class PythonSandbox:
                         ) as session:
                             await session.load_session(state)
                             restored = True
-                            return await _run(session, code, wrappers, by_id, output, bindings)
+                            return await _run(session, code, wrappers, drive, output, bindings)
                     except MontyError:
                         if restored:
                             raise
@@ -216,7 +225,7 @@ class PythonSandbox:
                     script_name="main.py",
                     limits=monty_limits,  # type: ignore[arg-type]
                 ) as session:
-                    return await _run(session, code, wrappers, by_id, output, None)
+                    return await _run(session, code, wrappers, drive, output, None)
         except TimeoutError as error:
             if not deadline.expired():
                 raise _host_failure(error) from None
@@ -246,12 +255,12 @@ async def _run(
     session: Any,
     code: str,
     wrappers: Mapping[str, ClassInstance],
-    by_id: Mapping[uuid.UUID, Tool | type],
+    drive: Callable[[Any], Awaitable[Any]],
     output: _Output,
     restored: Any,
 ) -> Evaluation:
     snapshot = await session.feed_start(code, inputs=dict(wrappers), print_callback=output)
-    value = _from_sandbox(await _drive(snapshot, by_id))
+    value = _from_sandbox(await drive(snapshot))
 
     # Tools are bound afresh for every evaluation and unbound after it, so
     # the state never holds a reference to one, and their names are not
@@ -287,24 +296,50 @@ class _Output:
             self.text += text
 
 
-async def _drive(snapshot: Any, by_id: Mapping[uuid.UUID, Tool | type]) -> Any:
+async def _drive(
+    snapshot: Any, *, by_id: Mapping[uuid.UUID, Tool | type], max_pending_bytes: int | None
+) -> Any:
     """Answers the code's requests until it completes, and returns its value.
 
     Monty hands control back at every call that leaves the interpreter. A
     plain tool method is run and answered on the spot. An `async` one is
     answered with a future and runs once the code awaits it, as a coroutine
-    would, so the code can gather several. Everything the operating system
-    would serve - files, the environment, imports from disk - is refused.
+    would, so the code can gather several. Calls the code has not awaited
+    yet hold their arguments on the host, so there may be at most
+    `_MAX_PENDING_CALLS` of them, holding at most `max_pending_bytes`.
+    Everything the operating system would serve - files, the environment,
+    imports from disk - is refused.
     """
     unstarted: dict[int, Callable[[], Awaitable[Any]]] = {}
     running: dict[int, asyncio.Future[Any]] = {}
+    held: dict[int, int] = {}
+    held_bytes = 0
+
+    async def pending(call_id: int, call: Callable[[], Awaitable[Any]], size: int) -> Any:
+        nonlocal held_bytes
+        refusal = None
+        if len(held) >= _MAX_PENDING_CALLS:
+            refusal = f"{_MAX_PENDING_CALLS} tool calls are pending"
+        elif max_pending_bytes is not None and held_bytes + size > max_pending_bytes:
+            refusal = f"pending tool calls hold over {max_pending_bytes} bytes of arguments"
+        if refusal is not None:
+            error = RuntimeError(f"{refusal}; await some of them before making more")
+            return await snapshot.resume({"exception": error})
+        held[call_id] = size
+        held_bytes += size
+        unstarted[call_id] = call
+        return await snapshot.resume({"future": ...})
+
     try:
         while not isinstance(snapshot, MontyComplete):
             if isinstance(snapshot, AsyncFutureSnapshot):
                 awaited = list(snapshot.pending_call_ids)
                 for call_id in awaited:
                     if call_id in unstarted:
-                        running[call_id] = asyncio.ensure_future(unstarted.pop(call_id)())
+                        # Settled inside its own task: a task that ends in
+                        # SystemExit re-raises it out of the event loop.
+                        call = unstarted.pop(call_id)()
+                        running[call_id] = asyncio.ensure_future(_settled(call))
                 waiting = [running[call_id] for call_id in awaited if call_id in running]
                 if len(waiting) < len(awaited) or not waiting:
                     raise SandboxError(
@@ -313,10 +348,12 @@ async def _drive(snapshot: Any, by_id: Mapping[uuid.UUID, Tool | type]) -> Any:
                     )
                 await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                 settled: dict[int, Any] = {
-                    call_id: await _settled(running.pop(call_id))
+                    call_id: running.pop(call_id).result()
                     for call_id in awaited
                     if running[call_id].done()
                 }
+                for call_id in settled:
+                    held_bytes -= held.pop(call_id, 0)
                 snapshot = await snapshot.resume(settled)
             elif not isinstance(snapshot, AsyncFunctionSnapshot):
                 # A name the code never defined: answering without a value raises NameError.
@@ -328,16 +365,16 @@ async def _drive(snapshot: Any, by_id: Mapping[uuid.UUID, Tool | type]) -> Any:
                     await asyncio.sleep(seconds)
                     snapshot = await snapshot.resume({"return_value": None})
                 elif operation == "system.async_sleep":
-                    unstarted[snapshot.call_id] = functools.partial(asyncio.sleep, seconds)
-                    snapshot = await snapshot.resume({"future": ...})
+                    sleep = functools.partial(asyncio.sleep, seconds)
+                    snapshot = await pending(snapshot.call_id, sleep, 0)
                 else:
                     snapshot = await snapshot.resume_not_handled()
             else:
                 target = by_id.get(snapshot.object_id)  # type: ignore[arg-type]
                 name = str(snapshot.function_name)
                 function = functions(target).get(name) if isinstance(target, Tool) else None
-                arguments = _from_sandbox(list(snapshot.args))
-                keywords = _from_sandbox(dict(snapshot.kwargs))
+                arguments = _from_sandbox(list(snapshot.args), references=True)
+                keywords = _from_sandbox(dict(snapshot.kwargs), references=True)
                 label = f"{name_of(target)}.{name}"
                 if snapshot.object_id is None:
                     error: Exception = NameError(f"name '{name}' is not defined")
@@ -347,10 +384,9 @@ async def _drive(snapshot: Any, by_id: Mapping[uuid.UUID, Tool | type]) -> Any:
                     error = AttributeError(f"'{owner}' object has no attribute '{name}'")
                     snapshot = await snapshot.resume({"exception": error})
                 elif inspect.iscoroutinefunction(function):
-                    unstarted[snapshot.call_id] = functools.partial(
-                        _call, function, label, arguments, keywords
-                    )
-                    snapshot = await snapshot.resume({"future": ...})
+                    call = functools.partial(_call, function, label, arguments, keywords)
+                    size = _size(arguments) + _size(keywords)
+                    snapshot = await pending(snapshot.call_id, call, size)
                 else:
                     call = _call(function, label, arguments, keywords)
                     snapshot = await snapshot.resume(await _settled(call))
@@ -369,7 +405,8 @@ async def _call(function: Any, label: str, arguments: list[Any], keywords: dict[
     if inspect.iscoroutinefunction(function):
         result = await function(*arguments, **keywords)
     else:
-        result = await asyncio.to_thread(function, *arguments, **keywords)
+        call = functools.partial(contextvars.copy_context().run, function, *arguments, **keywords)
+        result = await asyncio.get_running_loop().run_in_executor(_TOOL_THREADS, call)
     return _to_sandbox(result)
 
 
@@ -383,22 +420,29 @@ async def _settled(call: Awaitable[Any]) -> Any:
             raise
         # The tool cancelled itself; the evaluation was not asked to stop.
         return {"exception": RuntimeError("the call was cancelled")}
-    except Exception as error:
+    except BaseException as error:
+        # SystemExit and the like too: a tool wrapping a CLI parser must not
+        # end the application.
         return {"exception": _deliverable(error)}
 
 
 _KNOWN_EXCEPTIONS = {name for name in typing.get_args(pydantic_monty.ExcType) if "." not in name}
 
 
-def _deliverable(error: Exception) -> Exception:
+def _deliverable(error: BaseException) -> Exception:
     """The exception as the code can catch it.
 
     The interpreter knows the built-in exception classes. Any other class
     would arrive as a bare `Exception` and lose its name, so it is delivered
-    as a `RuntimeError` that carries the name in its message.
+    as a `RuntimeError` that carries the name in its message, as are the
+    ones that are not errors, such as `SystemExit`.
     """
     kind = type(error)
-    if kind.__module__ == "builtins" and kind.__name__ in _KNOWN_EXCEPTIONS:
+    if (
+        isinstance(error, Exception)
+        and kind.__module__ == "builtins"
+        and kind.__name__ in _KNOWN_EXCEPTIONS
+    ):
         return error
     detail = str(error)
     return RuntimeError(f"{kind.__name__}: {detail}" if detail else kind.__name__)
@@ -449,24 +493,54 @@ def _to_sandbox(value: Any) -> Any:
     )
 
 
-def _from_sandbox(value: Any) -> Any:
+def _from_sandbox(value: Any, *, references: bool = False) -> Any:
     """A value the code produced, as plain data for a tool or the application.
 
     An instance of a class the code defined arrives as a dict of its
     attributes; a reference to a type or function of the interpreter, which
-    means nothing outside it, as its name.
+    means nothing outside it, as its name. So do the host's own objects the
+    code was handed, tools and the classes it may pass to a tool, except
+    that with `references` such a class stays itself, for the tool that
+    takes it: a tool never receives another tool, and the application never
+    receives either.
     """
+
+    def convert(item: Any) -> Any:
+        return _from_sandbox(item, references=references)
+
     if isinstance(value, MontyClassProxy):
-        return {name: _from_sandbox(item) for name, item in value.attributes.items()}
+        return {name: convert(item) for name, item in value.attributes.items()}
     if isinstance(value, (MontyStdTypeProxy, MontyClassTypeProxy)):
         return value.name
+    if isinstance(value, Tool):
+        return name_of(value)
+    if isinstance(value, type):
+        return value if references else name_of(value)
     if isinstance(value, dict):
-        return {_from_sandbox(key): _from_sandbox(item) for key, item in value.items()}
+        return {convert(key): convert(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_from_sandbox(item) for item in value]
+        return [convert(item) for item in value]
     if isinstance(value, tuple):
-        return tuple(_from_sandbox(item) for item in value)
+        return tuple(convert(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return type(value)(convert(item) for item in value)
     return value
+
+
+def _size(value: Any) -> int:
+    """The bytes `value` takes on the host: `sys.getsizeof` of every object it
+    holds, which counts a container's slots as well as its own header."""
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        total += sys.getsizeof(item)
+        if isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            stack.extend(item)
+    return total
 
 
 def _check(code: Any) -> None:

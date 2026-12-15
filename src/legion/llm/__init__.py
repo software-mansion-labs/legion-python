@@ -1,11 +1,11 @@
 """Model access: one structured request, behind `provider:model` strings.
 
-Evoca asks a model for exactly one thing, a JSON object that matches a
+Legion asks a model for exactly one thing, a JSON object that matches a
 schema, so a provider is one method. `openai` ships, built on the official
 SDK, and with it every server that speaks the OpenAI Chat Completions API:
 
-    from evoca import llm
-    from evoca.llm.openai import OpenAIProvider
+    from legion import llm
+    from legion.llm.openai import OpenAIProvider
 
     llm.register("lmstudio", OpenAIProvider(base_url="http://localhost:1234/v1", api_key="-"))
 
@@ -47,7 +47,7 @@ class Provider(Protocol):
         """Asks `model` to continue `messages` with one JSON object matching `schema`.
 
         `model` is the part of the model string after the provider's name.
-        Raise on a failed request: Evoca feeds the failure back to the loop
+        Raise on a failed request: Legion feeds the failure back to the loop
         and retries, up to the agent's `max_retries`.
         """
         ...
@@ -70,10 +70,24 @@ async def generate_object(
     model: str, messages: Sequence[Message], schema: Mapping[str, Any]
 ) -> Completion:
     """One structured request to the model a `provider:model` string names."""
-    provider_name, separator, model_name = model.partition(":")
-    if not separator or not model_name:
+    provider, model_name = resolve(model)
+    return await provider.generate_object(model_name, messages, schema)
+
+
+def resolve(model: str) -> tuple[Provider, str]:
+    """The provider a `provider:model` string names, and the model name it is given.
+
+    Builds a built-in provider on first use, so a malformed string, an
+    unknown provider, a missing SDK or missing credentials raise here, before
+    any request. Legion calls it before every turn, so these fail the call
+    instead of being retried as failed requests.
+    """
+    provider_name, separator, model_name = (
+        model.partition(":") if isinstance(model, str) else ("", "", "")
+    )
+    if not separator or not provider_name or not model_name:
         raise ValueError(f'expected a "provider:model" string, got: {model!r}')
-    return await _provider(provider_name).generate_object(model_name, messages, schema)
+    return _provider(provider_name), model_name
 
 
 def _provider(name: str) -> Provider:
@@ -82,7 +96,7 @@ def _provider(name: str) -> Provider:
             known = ", ".join(sorted({*_providers, *_factories}))
             raise LookupError(
                 f"no model provider named {name!r} (known: {known}); "
-                "add one with evoca.llm.register()"
+                "add one with legion.llm.register()"
             )
         _providers[name] = _factories[name]()
     return _providers[name]

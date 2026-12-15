@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import evoca
-from evoca import Agent, AgentTool, Config, Tool, prompt
-from evoca.evaluation import format_error, format_result
-from evoca.sandbox import Evaluation, PythonSandbox
-from evoca.tools.help import HELP
+import pprint
+
+import legion
+from legion import Agent, AgentTool, Config, Tool, prompt
+from legion.evaluation import format_error, format_result
+from legion.sandbox import Evaluation, PythonSandbox
+from legion.tools.help import HELP
 from tests.support import MathAgent, MathTool, NoToolAgent
 
 
@@ -40,7 +42,7 @@ class StructuredAgent(Agent):
 
 
 def system_prompt(agent_class, mode="executor", **config):
-    tools = (*evoca.agent.resolve_tools(agent_class), HELP)
+    tools = (*legion.agent.resolve_tools(agent_class), HELP)
     return prompt.system_prompt(agent_class, Config(**config), tools, mode=mode)
 
 
@@ -146,7 +148,7 @@ class TestMcpPrompt:
 
 class TestFormatting:
     async def formatted(self, value, names=(), output="", **config):
-        agent = await evoca.start(MathAgent, **config)
+        agent = await legion.start(MathAgent, **config)
         bindings = {"state": b"", "names": list(names)}
         return format_result(Evaluation(value, bindings, output), bindings, agent)
 
@@ -168,12 +170,44 @@ class TestFormatting:
 
     async def test_the_value_and_the_variables_are_truncated(self):
         text = await self.formatted("a" * 500, max_message_length=50)
-        assert "[... truncated" in text and "a" * 100 not in text
+        assert "[... cut at 50 bytes; the value is larger ...]" in text and "a" * 100 not in text
         text = await self.formatted(
             1, [f"variable_{index}" for index in range(1000)], max_message_length=200
         )
         assert "Available variables: `variable_0`" in text and "[... truncated" in text
         assert len(text) < 600
+
+    async def test_a_huge_value_is_cut_without_being_shown_whole(self):
+        shown = []
+
+        class Counted:
+            def __repr__(self):
+                shown.append(self)
+                return "item"
+
+        text = await self.formatted([Counted()] * 1_000_000, max_message_length=1_000)
+        assert "[item, item," in text and "[... cut at 1000 bytes; the value is larger ...]" in text
+        assert len(shown) < 1_000
+
+    async def test_a_value_cut_as_it_is_written_says_where_not_how_much(self):
+        text = await self.formatted(list(range(1_500_000)), max_message_length=40_000)
+        assert "[... cut at 40000 bytes; the value is larger ...]" in text
+        assert "truncated" not in text
+        assert len(text.split("```")[1].split("\n\n[...")[0].encode()) <= 40_001
+
+    async def test_a_value_laid_out_past_the_limit_says_how_much_was_dropped(self):
+        value = [{"id": index, "title": f"Talk {index}"} for index in range(20)]
+        limit = len(repr(value)) + 10
+        text = await self.formatted(value, max_message_length=limit)
+        dropped = len(pprint.pformat(value, width=100).encode()) - limit
+        assert f"[... truncated {dropped} bytes ...]" in text
+
+    async def test_plain_values_are_shown_as_python_writes_them(self):
+        value = {"a": (1,), "b": {2}, "c": [b"x", None, 1.5, True], "d": set(), "e": ()}
+        assert repr(value) in await self.formatted(value)
+        assert repr(frozenset({3})) in await self.formatted(frozenset({3}))
+        cut = await self.formatted(["x" * 100_000], max_message_length=100)
+        assert cut.count("x") <= 100 and "[... cut at 100 bytes" in cut
 
     async def test_a_long_string_is_shown_whole_under_the_limit(self):
         text = await self.formatted("a" * 10_000)
@@ -187,11 +221,11 @@ class TestFormatting:
         assert format_error("bad \udcff byte") == "bad ? byte"
 
     async def test_variables_past_max_bindings_bytes_fail_the_execution(self):
-        agent = await evoca.start(MathAgent, max_bindings_bytes=2_000)
+        agent = await legion.start(MathAgent, max_bindings_bytes=2_000)
         await agent.eval("small = 'x' * 10")
         try:
             await agent.eval("big = 'y' * 100_000")
-        except evoca.EvalError as error:
+        except legion.EvalError as error:
             assert "over the 2000 byte limit" in str(error)
             assert "keep less in variables" in str(error)
         else:
@@ -199,7 +233,7 @@ class TestFormatting:
         assert "False" in await agent.eval("'big' in locals()")
 
     async def test_the_size_check_is_skipped_under_iteration_scope(self):
-        agent = await evoca.start(MathAgent, max_bindings_bytes=2_000, binding_scope="iteration")
+        agent = await legion.start(MathAgent, max_bindings_bytes=2_000, binding_scope="iteration")
         assert "100000" in await agent.eval("big = 'y' * 100_000\nlen(big)")
 
 

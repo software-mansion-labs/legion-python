@@ -7,8 +7,8 @@ import time
 
 import pytest
 
-import evoca
-from evoca import (
+import legion
+from legion import (
     InMemoryRateLimiter,
     InMemoryStore,
     Policy,
@@ -17,8 +17,8 @@ from evoca import (
     RateLimitExceeded,
     Rule,
 )
-from evoca.rate_limiter import OFF, ResolvedRateLimit, resolve
-from evoca.store import Payload
+from legion.rate_limiter import OFF, ResolvedRateLimit, resolve
+from legion.store import Payload
 from tests.conftest import reply, run_code
 from tests.support import MathAgent
 
@@ -43,44 +43,44 @@ class TestResolve:
 
     def test_the_configured_limiter_meets_the_rules_given_at_start(self):
         limiter = Limiter()
-        evoca.configure(rate_limiter=limiter)
+        legion.configure(rate_limiter=limiter)
         resolved = resolve(RateLimit(rules=[Rule(IP, POLICY)]))
         assert resolved == ResolvedRateLimit(limiter, (Rule(IP, POLICY),))
         assert resolved.active
 
     def test_a_limiter_given_at_start_wins(self):
-        evoca.configure(rate_limiter=Limiter())
+        legion.configure(rate_limiter=Limiter())
         other = Limiter()
         assert resolve(RateLimit(limiter=other, rules=[Rule(IP, POLICY)])).limiter is other
 
     def test_a_missing_policy_is_filled_from_the_default(self):
-        evoca.configure(rate_limiter=Limiter(), default_policy=POLICY)
+        legion.configure(rate_limiter=Limiter(), default_policy=POLICY)
         resolved = resolve(RateLimit(rules=[Rule(IP), Rule(EMAIL, NARROW)]))
         assert resolved.rules == (Rule(IP, POLICY), Rule(EMAIL, NARROW))
 
     def test_a_rule_without_any_policy_is_refused(self):
-        evoca.configure(rate_limiter=Limiter())
+        legion.configure(rate_limiter=Limiter())
         with pytest.raises(ValueError, match="expected a Policy"):
             resolve(RateLimit(rules=[Rule(IP)]))
 
     def test_rules_need_a_limiter(self):
         with pytest.raises(ValueError, match="rules need a limiter"):
             resolve(RateLimit(rules=[Rule(IP, POLICY)]))
-        evoca.configure(rate_limiter=Limiter())
+        legion.configure(rate_limiter=Limiter())
         with pytest.raises(ValueError, match="rules need a limiter"):
             resolve(RateLimit(limiter=None, rules=[Rule(IP, POLICY)]))
 
     def test_a_limiter_without_rules_is_no_limit_with_a_warning(self, caplog):
-        evoca.configure(rate_limiter=Limiter())
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        legion.configure(rate_limiter=Limiter())
+        with caplog.at_level(logging.WARNING, logger="legion"):
             assert resolve(None) == OFF
             assert resolve(RateLimit(limiter=Limiter())) == OFF
         assert caplog.text.count("is configured but no rules were given") == 2
         assert "runs without rate limiting" in caplog.text
 
     def test_empty_rules_opt_out_silently(self, caplog):
-        evoca.configure(rate_limiter=Limiter())
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        legion.configure(rate_limiter=Limiter())
+        with caplog.at_level(logging.WARNING, logger="legion"):
             assert resolve(RateLimit(rules=[])) == OFF
         assert caplog.text == ""
 
@@ -111,8 +111,8 @@ class TestResolve:
         assert resolve(None, inherited) == inherited
 
     def test_a_parent_that_opted_out_keeps_its_subtree_unlimited_without_a_warning(self, caplog):
-        evoca.configure(rate_limiter=Limiter(), default_policy=POLICY)
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        legion.configure(rate_limiter=Limiter(), default_policy=POLICY)
+        with caplog.at_level(logging.WARNING, logger="legion"):
             assert resolve(None, OFF) == OFF
         assert caplog.text == ""
         with pytest.raises(ValueError, match="parent agent runs without rate limiting"):
@@ -120,7 +120,7 @@ class TestResolve:
 
     def test_the_inherited_limit_wins_over_configure_and_is_overridden_by_what_is_given(self):
         limiter, other = Limiter(), Limiter()
-        evoca.configure(rate_limiter=other)
+        legion.configure(rate_limiter=other)
         inherited = ResolvedRateLimit(limiter, (Rule(IP, POLICY),))
         assert resolve(None, inherited).limiter is limiter
         replaced = resolve(RateLimit(rules=[Rule(EMAIL, NARROW)]), inherited)
@@ -248,8 +248,10 @@ class TestInMemoryRateLimiter:
         model.answers_with(answer)
         policy = Policy(window_seconds=60, max_running_agents=1)
         limit = RateLimit(limiter=self.limiter, rules=[Rule(IP, policy)])
-        first = await evoca.start(MathAgent, store=self.store, agent_id="first", rate_limit=limit)
-        second = await evoca.start(MathAgent, store=self.store, agent_id="second", rate_limit=limit)
+        first = await legion.start(MathAgent, store=self.store, agent_id="first", rate_limit=limit)
+        second = await legion.start(
+            MathAgent, store=self.store, agent_id="second", rate_limit=limit
+        )
         first.cast("hold a slot")
         while not model.requests:
             await asyncio.sleep(0.005)
@@ -265,7 +267,7 @@ class TestInMemoryRateLimiter:
     async def test_a_running_row_whose_agent_is_gone_holds_no_slot(self):
         await self.store.save(Payload("ghost", status="running", ratelimit_metadata=IP))
         rules = [Rule(IP, Policy(window_seconds=60, max_running_agents=1))]
-        agent = await evoca.start(MathAgent, store=self.store, agent_id="live")
+        agent = await legion.start(MathAgent, store=self.store, agent_id="live")
         await self.limiter.enforce("live", rules)
         assert agent.running
 
@@ -273,7 +275,7 @@ class TestInMemoryRateLimiter:
         limit = RateLimit(
             limiter=self.limiter, rules=[Rule(IP, Policy(window_seconds=60, max_evals=2))]
         )
-        agent = await evoca.start(MathAgent, store=self.store, agent_id="a", rate_limit=limit)
+        agent = await legion.start(MathAgent, store=self.store, agent_id="a", rate_limit=limit)
         await agent.eval("1")
         await agent.eval("2")
         with pytest.raises(RateLimited) as raised:
@@ -285,7 +287,7 @@ class TestInMemoryRateLimiter:
         limit = RateLimit(
             limiter=self.limiter, rules=[Rule(IP, Policy(window_seconds=60, max_tokens=100))]
         )
-        agent = await evoca.start(MathAgent, store=self.store, agent_id="a", rate_limit=limit)
+        agent = await legion.start(MathAgent, store=self.store, agent_id="a", rate_limit=limit)
         assert await agent.call("spend") == 2
         with pytest.raises(RateLimited) as raised:
             await agent.call("denied")
@@ -299,18 +301,18 @@ class TestInMemoryRateLimiter:
                 with pytest.raises(
                     ValueError, match="need the agent's store to be the limiter's store"
                 ):
-                    await evoca.start(
+                    await legion.start(
                         MathAgent,
                         store=store,
                         rate_limit=RateLimit(limiter=self.limiter, rules=rules),
                     )
         rules = [Rule(IP, Policy(window_seconds=60, max_agents=1))]
-        await evoca.start(MathAgent, rate_limit=RateLimit(limiter=self.limiter, rules=rules))
+        await legion.start(MathAgent, rate_limit=RateLimit(limiter=self.limiter, rules=rules))
 
     async def test_token_and_eval_limits_need_usage_tracking(self):
-        evoca.configure(track_usage=False)
+        legion.configure(track_usage=False)
         rules = [Rule(IP, Policy(window_seconds=60, max_evals=1))]
         with pytest.raises(ValueError, match="need usage tracking"):
-            await evoca.start(
+            await legion.start(
                 MathAgent, store=self.store, rate_limit=RateLimit(limiter=self.limiter, rules=rules)
             )

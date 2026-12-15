@@ -22,7 +22,7 @@ no evaluation answers every `repl` call with a tool error.
 ## Sessions are agents
 
 Every `repl` call runs in a regular agent, started with the options
-`evoca.start` takes. `session` decides which: it receives a `SessionContext`
+`legion.start` takes. `session` decides which: it receives a `SessionContext`
 for the call and returns those options.
 
     def session(context: SessionContext) -> dict:
@@ -47,15 +47,19 @@ must be of the server's agent class or every call to it is refused.
 
 Without an `agent_id`, every MCP session gets an anonymous agent of its own,
 started on its first call and stopped when the session is deleted or after
-`idle_timeout` (thirty minutes unless `session` says otherwise). Over HTTP,
-pair that with a `token_verifier`, or anyone who reaches the endpoint gets a
-sandbox.
+`idle_timeout` (thirty minutes unless `session` says otherwise). It is kept
+in no store unless `session` returns one, so sessions that end leave no rows
+behind; token, eval and running-agent limits count what a store holds, so
+they need one. Over HTTP, pair anonymous agents with a `token_verifier`, or
+anyone who reaches the endpoint gets a sandbox.
 
 Over HTTP, sessions need a protocol revision that has them, so the server
 does not offer the stateless 2026-07-28 revision there: clients negotiate
 the handshake revisions instead. A client that speaks it anyway gets an agent
-per call unless `session` names one. Over stdio there is one caller and one
-agent, whatever the revision.
+per call unless `session` names one. `SessionContext.session_id` is the
+session the MCP SDK matched the request to, never a header it did not check,
+so a caller cannot reach another session's agent by sending its id. Over
+stdio there is one caller and one agent, whatever the revision.
 
 ## Limits
 
@@ -64,6 +68,28 @@ agent, whatever the revision.
   sandbox timeout the model can read. A call still waiting for a busy agent
   when it times out never runs; one already running finishes and is saved,
   so a retry runs the code a second time.
+- A session's agent keeps the last 40 messages of its conversation, and
+  1 MB of variables unless `max_bindings_bytes` is set for it, in the
+  agent's `config`, with `legion.configure` or by `session`: the host's
+  model keeps its own history. Over HTTP, at most `max_sessions` sessions,
+  100 by default, are open at once; see `MCPServer.streamable_http_app`.
+- At most `max_concurrent_evaluations` calls, eight by default, evaluate at
+  once across every session; each holds a worker process with up to the
+  agent's `sandbox_max_memory`. A call takes its slot when its code starts,
+  not while it waits for a busy agent, and keeps it until the code ends,
+  even past `request_timeout`. The rest wait their turn, and the wait
+  counts towards `request_timeout`; a call that times out before its code
+  started is told the code did not run.
+- One principal evaluates at most `max_evaluations_per_principal` calls at
+  once, half the slots and at least one by default, so one caller cannot
+  hold every slot while others wait out their timeout; its calls past that
+  wait for one of its own to end. The principal is the caller the
+  `token_verifier` vouched for: the token's client id, issuer (its `iss`
+  claim) and subject together, as the MCP SDK's `principal_components`
+  reads them, so one user through two clients counts as two. A verifier
+  that leaves `subject` unset makes every user of one client a single
+  principal, so set it. Without a token, as over stdio or HTTP without a
+  `token_verifier`, there is no principal and no cap of this kind.
 - Hosts read only so much of the instructions and of a tool description;
   Claude Code cuts both at 2,048 characters. The server logs a warning when
   either is longer than `instructions_budget`.
@@ -72,23 +98,24 @@ agent, whatever the revision.
   cannot reach a server on localhost through DNS rebinding. Requests with
   no `Origin`, as CLI and desktop hosts send them, are served.
 
-Needs the `mcp` extra: `pip install "evoca[mcp]"`.
+Needs the `mcp` extra: `pip install "swmansion-legion[mcp]"`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import mcp.types as types
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.provider import AccessToken, principal_components
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -96,21 +123,34 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import agent as agents
 from . import config as configuration
 from . import prompt, telemetry
 from .agent import Agent
-from .errors import AgentClassMismatch, AlreadyStarted, EvalError, NotRunning, RateLimited
+from .errors import (
+    AgentClassMismatch,
+    AlreadyStarted,
+    ClaimedElsewhere,
+    EvalError,
+    NotRunning,
+    RateLimited,
+)
 from .tool import Tool
 from .tools.help import HELP
 
-_logger = logging.getLogger("evoca")
+_logger = logging.getLogger("legion")
 
 DEFAULT_INSTRUCTIONS_BUDGET = 2048
 DEFAULT_IDLE_TIMEOUT = 30 * 60.0
+DEFAULT_MAX_CONCURRENT_EVALUATIONS = 8
+DEFAULT_MAX_SESSIONS = 100
 REQUEST_SLACK = 30.0
+# The host's model keeps its own history and writes every step, so a session's
+# agent keeps less than a chat agent does, unless its settings say otherwise.
+EVAL_HISTORY = 40
+MAX_BINDINGS_BYTES = 1_000_000
 
 _SESSION_HEADER = "mcp-session-id"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -121,8 +161,8 @@ _STDIO_SESSION = "stdio"
 class SessionContext:
     """What is known about the caller of one MCP request.
 
-    `session_id` is the transport's session, `None` where there is none.
-    `headers` are the HTTP request's, empty over stdio. `access_token` is
+    `session_id` is the session the MCP SDK matched the request to, `None`
+    where there is none. `headers` are the HTTP request's, empty over stdio. `access_token` is
     what the server's `token_verifier` made of the bearer token, `None`
     without one.
     """
@@ -146,6 +186,9 @@ class MCPServer:
       the `repl` description the hosts you target read; `None` skips the check
     - `request_timeout` - seconds one `repl` call may take. Required when the
       agent has no `sandbox_timeout` to derive it from
+    - `max_concurrent_evaluations` - `repl` calls that may evaluate at once
+    - `max_evaluations_per_principal` - how many of those one principal may
+      hold; half of them, and at least one, unless given. See "Limits"
     """
 
     def __init__(
@@ -158,7 +201,21 @@ class MCPServer:
         instructions: str | None = None,
         instructions_budget: int | None = DEFAULT_INSTRUCTIONS_BUDGET,
         request_timeout: float | None = None,
+        max_concurrent_evaluations: int = DEFAULT_MAX_CONCURRENT_EVALUATIONS,
+        max_evaluations_per_principal: int | None = None,
     ) -> None:
+        if not _positive(max_concurrent_evaluations):
+            raise ValueError(
+                "expected max_concurrent_evaluations to be a positive integer, "
+                f"got: {max_concurrent_evaluations!r}"
+            )
+        if max_evaluations_per_principal is None:
+            max_evaluations_per_principal = max(1, max_concurrent_evaluations // 2)
+        elif not _positive(max_evaluations_per_principal):
+            raise ValueError(
+                "expected max_evaluations_per_principal to be a positive integer, "
+                f"got: {max_evaluations_per_principal!r}"
+            )
         self.agent = agent
         self.name = name
         self.version = version
@@ -169,6 +226,8 @@ class MCPServer:
             HELP,
         )
         self._anonymous: dict[str, Agent] = {}
+        self._starting: dict[str, asyncio.Future[Agent]] = {}
+        self._slots = _EvaluationSlots(max_concurrent_evaluations, max_evaluations_per_principal)
         self._warned_open = False
 
         if request_timeout is None:
@@ -225,6 +284,12 @@ class MCPServer:
 
         Run it with any ASGI server. When mounting it inside another
         application, run its lifespan too: the MCP session manager lives in it.
+
+        `max_sessions` defaults to 100 here, not to the SDK's 10,000, since
+        every session may hold an agent: up to about 40 x
+        `max_message_length` + `max_bindings_bytes` of memory, some 2.6 MB
+        with the defaults, so 100 sessions take some 260 MB. A request that
+        would open one more is answered 503 until one ends or expires.
         """
         if options.get("token_verifier") is None and not self._warned_open:
             self._warned_open = True
@@ -239,6 +304,7 @@ class MCPServer:
         options.setdefault(
             "transport_security", TransportSecuritySettings(enable_dns_rebinding_protection=False)
         )
+        options.setdefault("max_sessions", DEFAULT_MAX_SESSIONS)
         server = self.protocol_server(sessions=True)
         app = server.streamable_http_app(streamable_http_path=path, **options)
         app.add_middleware(_SessionEnd, server=self)
@@ -273,7 +339,8 @@ class MCPServer:
 
         failure: EvalError | None = None
         text = ""
-        with telemetry.span("evoca.mcp.call", metadata) as stop:
+        slot = _Slot(self._slots, _principal(context.access_token))
+        with telemetry.span("legion.mcp.call", metadata) as stop:
             try:
                 async with asyncio.timeout(self.request_timeout):
                     text = await agent.eval(
@@ -281,20 +348,28 @@ class MCPServer:
                         vault=vault,
                         require_agent=self.agent,
                         exclude_tools=lambda tool: not tool.mcp,
+                        _slot=slot,
                     )
             except EvalError as error:
                 failure = error
             except TimeoutError:
-                failure = EvalError(
-                    f"The call timed out after {self.request_timeout * 1000:g} ms. It may "
-                    "still finish and its step be saved, so check the variables before "
-                    "running it again."
-                )
+                timed_out = f"The call timed out after {self.request_timeout * 1000:g} ms"
+                if slot.give_up():
+                    failure = EvalError(
+                        f"{timed_out}. It may still finish and its step be saved, so check "
+                        "the variables before running it again."
+                    )
+                else:
+                    failure = EvalError(
+                        f"{timed_out} while it waited for its turn, and its code did not "
+                        "run; send it again."
+                    )
             except RateLimited as error:
                 failure = EvalError(_rate_limited(error))
             except NotRunning:
                 failure = EvalError("The session's agent stopped; send the call again.")
             finally:
+                slot.give_up()
                 if ephemeral:
                     agent.cancel()
             stop["success"] = failure is None
@@ -322,7 +397,7 @@ class MCPServer:
             "session_id": context.session_id,
             "tool": tool,
         }
-        with telemetry.span("evoca.mcp.call", metadata) as stop:
+        with telemetry.span("legion.mcp.call", metadata) as stop:
             stop["success"] = True
             if tool is None:
                 return prompt.tool_index(self._tools)
@@ -352,23 +427,23 @@ class MCPServer:
     ) -> tuple[Agent, bool]:
         """The agent a call runs in, and whether it lives for that call only."""
         options.setdefault("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+        configured = {**configuration.settings.config, **self.agent.config}
+        if "max_bindings_bytes" not in configured:
+            options.setdefault("max_bindings_bytes", MAX_BINDINGS_BYTES)
         agent_id = options.get("agent_id")
         # A request over HTTP that names no session has no later request to
         # share variables with, and must not share them with other callers.
         ephemeral = agent_id is None and context.session_id is None and bool(context.headers)
-        key = context.session_id or _STDIO_SESSION
-
-        if agent_id is not None:
-            running = agents.lookup(agent_id)
-        elif ephemeral:
-            running = None
-        else:
-            running = self.anonymous_agent(context.session_id)
-        if running is not None:
-            return running, False
+        if agent_id is None:
+            options.setdefault("store", _UNSAVED)
 
         try:
-            started = await agents.start(self.agent, **options)
+            if agent_id is not None:
+                running = agents.lookup(agent_id)
+                return running or await self._start(options), False
+            if ephemeral:
+                return await self._start(options), True
+            return await self._anonymous_for(context.session_id or _STDIO_SESSION, options), False
         except AlreadyStarted as error:
             return error.agent, False
         except AgentClassMismatch as error:
@@ -378,10 +453,42 @@ class MCPServer:
             ) from None
         except RateLimited as error:
             raise EvalError(_rate_limited(error)) from None
+        except ClaimedElsewhere:
+            raise EvalError(
+                "Another process is running a turn of this session's conversation, so its agent "
+                "could not start here; send the call again once that turn is over."
+            ) from None
 
-        if agent_id is None and not ephemeral:
-            self._anonymous[key] = started
-        return started, ephemeral
+    async def _anonymous_for(self, key: str, options: dict[str, Any]) -> Agent:
+        """The session's anonymous agent, started once however many calls arrive first."""
+        running = self._anonymous.get(key)
+        if running is not None and running.running:
+            return running
+        starting = self._starting.get(key)
+        if starting is None:
+            starting = self._starting[key] = asyncio.ensure_future(self._start(options))
+            starting.add_done_callback(lambda done: self._started(key, done))
+        return await asyncio.shield(starting)
+
+    def _started(self, key: str, starting: asyncio.Future[Agent]) -> None:
+        del self._starting[key]
+        if starting.cancelled() or starting.exception() is not None:
+            return
+        agent = self._anonymous[key] = starting.result()
+        assert agent._task is not None
+        agent._task.add_done_callback(lambda _task: self._forget(key, agent))
+
+    def _forget(self, key: str, agent: Agent) -> None:
+        if self._anonymous.get(key) is agent:
+            del self._anonymous[key]
+
+    async def _start(self, options: Mapping[str, Any]) -> Agent:
+        # From an empty context, so the agent holds nothing of the request that
+        # happened to start it; every call brings its own.
+        return await asyncio.get_running_loop().create_task(
+            agents.start(self.agent, **options, _eval_history=EVAL_HISTORY),
+            context=contextvars.Context(),
+        )
 
     async def _list_tools(
         self, context: ServerRequestContext[Any, Any], params: Any
@@ -485,19 +592,151 @@ class _OriginCheck:
         return urlsplit(origin).hostname in _LOCAL_HOSTS or origin in self.allowed_origins
 
 
+class _EvaluationSlots:
+    """A server's evaluation slots: `total` at once, of which one principal
+    holds at most `per_principal`. A call that may not take one now waits, in
+    the order the calls came, until it may."""
+
+    def __init__(self, total: int, per_principal: int) -> None:
+        self._total = total
+        self._per_principal = per_principal
+        self._taken = 0
+        self._taken_by: dict[Hashable, int] = {}
+        self.waiting: list[_Slot] = []
+
+    def free(self, principal: Hashable | None) -> bool:
+        if self._taken >= self._total:
+            return False
+        return principal is None or self._taken_by.get(principal, 0) < self._per_principal
+
+    def grant(self, principal: Hashable | None) -> None:
+        self._taken += 1
+        if principal is not None:
+            self._taken_by[principal] = self._taken_by.get(principal, 0) + 1
+
+    def give_back(self, principal: Hashable | None) -> None:
+        self._taken -= 1
+        if principal is not None:
+            left = self._taken_by.pop(principal) - 1
+            if left:
+                self._taken_by[principal] = left
+        for slot in list(self.waiting):
+            # A waiter whose task was cancelled leaves the queue only when the
+            # task next runs, which may be after this.
+            if slot.granted.done():
+                self.waiting.remove(slot)
+            elif self.free(slot.principal):
+                self.waiting.remove(slot)
+                self.grant(slot.principal)
+                slot.granted.set_result(True)
+
+
+class _Slot:
+    """One `repl` call's claim on an evaluation slot. The agent takes it just
+    before the call's code runs and gives it back once the code has run."""
+
+    def __init__(self, slots: _EvaluationSlots, principal: Hashable | None) -> None:
+        self.principal = principal
+        self.granted: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._slots = slots
+        self._started = False
+        self._given_up = False
+
+    async def take(self) -> bool:
+        if self._given_up:
+            return False
+        slots = self._slots
+        if slots.free(self.principal):
+            slots.grant(self.principal)
+        else:
+            slots.waiting.append(self)
+            try:
+                if not await self.granted:
+                    return False
+            except asyncio.CancelledError:
+                if self in slots.waiting:
+                    slots.waiting.remove(self)
+                elif self.granted.done() and not self.granted.cancelled() and self.granted.result():
+                    slots.give_back(self.principal)
+                raise
+        # Granted while the agent's task had yet to resume, and given up since.
+        if self._given_up:
+            slots.give_back(self.principal)
+            return False
+        self._started = True
+        return True
+
+    def give_back(self) -> None:
+        self._slots.give_back(self.principal)
+
+    def give_up(self) -> bool:
+        """Gives up on the call, so its code does not start if it has not, and
+        returns whether it had."""
+        self._given_up = True
+        if not self.granted.done():
+            if self in self._slots.waiting:
+                self._slots.waiting.remove(self)
+            self.granted.set_result(False)
+        return self._started
+
+
+def _principal(token: AccessToken | None) -> Hashable | None:
+    return None if token is None else principal_components(token)
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 class _SessionEnd:
-    """Stops a session's anonymous agent when the host deletes the session."""
+    """Stops a session's anonymous agent when the host deletes the session.
+
+    Only once the MCP SDK has accepted the deletion: it checks the session
+    and its owner, and a refused request must not end anyone's agent.
+    """
 
     def __init__(self, app: ASGIApp, server: MCPServer) -> None:
         self.app = app
         self.server = server
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self.app(scope, receive, send)
-        if scope["type"] == "http" and scope["method"] == "DELETE":
-            session_id = _header(scope, _SESSION_HEADER)
-            if session_id is not None:
-                await self.server.end_session(session_id)
+        if scope["type"] != "http" or scope["method"] != "DELETE":
+            await self.app(scope, receive, send)
+            return
+
+        status = 0
+
+        async def watched(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        await self.app(scope, receive, watched)
+        session_id = _header(scope, _SESSION_HEADER)
+        if 200 <= status < 300 and session_id is not None:
+            await self.server.end_session(session_id)
+
+
+class _Unsaved:
+    """The store of an anonymous agent whose session names none: it keeps nothing."""
+
+    persistence_frequency = "turn"
+
+    def __repr__(self) -> str:
+        return "no store (an anonymous MCP agent keeps none unless session returns one)"
+
+    async def get(self, agent_id: str) -> None:
+        return None
+
+    async def list(self, limit: int) -> list[Any]:
+        return []
+
+    async def save(self, payload: Any) -> None:
+        return None
+
+
+_UNSAVED = _Unsaved()
 
 
 def _header(scope: Scope, name: str) -> str | None:
@@ -514,10 +753,22 @@ def _session_context(context: ServerRequestContext[Any, Any]) -> SessionContext:
         return SessionContext()
     headers = {name.lower(): value for name, value in request.headers.items()}
     return SessionContext(
-        session_id=headers.get(_SESSION_HEADER),
+        session_id=_matched_session(context),
         headers=headers,
         access_token=get_access_token(),
     )
+
+
+def _matched_session(context: ServerRequestContext[Any, Any]) -> str | None:
+    # The SDK keeps the session it matched, after checking it exists and
+    # belongs to the caller, only on the connection, which it does not
+    # expose. The header is no substitute: requests on the 2026-07-28
+    # revision and to stateless apps carry one nobody checked. If the
+    # attribute ever moves, every call gets an agent of its own, never
+    # someone else's.
+    connection = getattr(context.session, "_connection", None)
+    session_id = getattr(connection, "session_id", None)
+    return session_id if isinstance(session_id, str) else None
 
 
 async def _no_discovery(context: ServerRequestContext[Any, Any], params: Any) -> Any:

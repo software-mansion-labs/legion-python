@@ -1,25 +1,25 @@
-"""Evoca: agents that live inside your application and get things done by writing code.
+"""Legion: agents that live inside your application and get things done by writing code.
 
 Give an agent some of your classes as tools. When it gets a task, the agent
 reads the tools' source, writes a Python script, runs it in a sandbox where
 the tools are the only way out, looks at the result and keeps going until
 the task is done.
 
-    class OrdersTool(evoca.Tool):
+    class OrdersTool(legion.Tool):
         def my_orders(self) -> list[dict]:
             "The signed-in customer's orders, newest first"
             ...
 
-    class SupportAgent(evoca.Agent):
+    class SupportAgent(legion.Agent):
         "Helps a signed-in customer with their orders."
 
         tools = [OrdersTool]
 
-    answer = await evoca.execute(SupportAgent, "Where's the hoodie I ordered?")
+    answer = await legion.execute(SupportAgent, "Where's the hoodie I ordered?")
 
 See `Agent` and `Tool` for what they are made of, `start` for long-lived
-agents, `evoca.store` and `evoca.rate_limiter` for persistence and limits,
-and `evoca.mcp` for serving an agent to MCP clients.
+agents, `legion.store` and `legion.rate_limiter` for persistence and limits,
+and `legion.mcp` for serving an agent to MCP clients.
 """
 
 from . import guard, llm, rate_limiter, sandbox, store, telemetry, tools, vault
@@ -29,8 +29,9 @@ from .errors import (
     AgentClassMismatch,
     AlreadyStarted,
     Cancelled,
+    ClaimedElsewhere,
     EvalError,
-    EvocaError,
+    LegionError,
     MaxIterationsReached,
     MaxRetriesReached,
     NotRecoverable,
@@ -52,13 +53,14 @@ __all__ = [
     "AgentTool",
     "AlreadyStarted",
     "Cancelled",
+    "ClaimedElsewhere",
     "Config",
     "EvalError",
-    "EvocaError",
     "HumanTool",
     "Image",
     "InMemoryRateLimiter",
     "InMemoryStore",
+    "LegionError",
     "MaxIterationsReached",
     "MaxRetriesReached",
     "Message",

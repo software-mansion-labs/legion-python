@@ -1,4 +1,4 @@
-"""Checks an installed evoca wheel: the sandbox calls a tool, and the core
+"""Checks an installed swmansion-legion wheel: the sandbox calls a tool, and the core
 imports no optional dependency. With --extras, every extra's module imports."""
 
 import asyncio
@@ -7,11 +7,11 @@ import importlib.metadata
 import pathlib
 import sys
 
-import evoca
-from evoca import Tool
-from evoca.sandbox import PythonSandbox
+import legion
+from legion import Tool
+from legion.sandbox import PythonSandbox
 
-assert "site-packages" in pathlib.Path(evoca.__file__).parts, evoca.__file__
+assert "site-packages" in pathlib.Path(legion.__file__).parts, legion.__file__
 
 
 class Numbers(Tool):
@@ -29,7 +29,8 @@ optional = sorted({"asyncpg", "mcp", "openai"} & sys.modules.keys())
 assert not optional, f"the core imported optional dependencies: {optional}"
 
 if "--extras" in sys.argv[1:]:
-    for module in ("evoca.mcp", "evoca.postgres", "evoca.llm.openai", "evoca.tools"):
+    for module in ("legion.mcp", "legion.postgres", "legion.llm.openai", "legion.tools"):
         importlib.import_module(module)
 
-print(f"evoca {importlib.metadata.version('evoca')}: checked with {sys.argv[1:] or 'no extras'}")
+version = importlib.metadata.version("swmansion-legion")
+print(f"swmansion-legion {version}: checked with {sys.argv[1:] or 'no extras'}")

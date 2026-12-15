@@ -1,4 +1,4 @@
-"""Tool definitions and the tools that ship with Evoca."""
+"""Tool definitions and the tools that ship with Legion."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import warnings
 
 import pytest
 
-import evoca
-from evoca import (
+import legion
+from legion import (
     Agent,
     AgentTool,
     EvalError,
@@ -20,9 +20,9 @@ from evoca import (
     Tool,
     prompt,
 )
-from evoca.tool import functions
-from evoca.tools.help import HELP, Help
-from tests.conftest import reply, run_code
+from legion.tool import functions
+from legion.tools.help import HELP, Help
+from tests.conftest import continue_with, reply, run_code
 from tests.support import (
     BareTool,
     MathAgent,
@@ -65,7 +65,32 @@ class DescribedTool(Tool):
         return len(items)
 
 
+class LookupMixin:
+    def find(self, name):
+        """Finds a record by its name."""
+        return name
+
+
+class HiddenBase(Tool):
+    def _connect(self):
+        return "connected"
+
+
+class RecordsTool(LookupMixin, HiddenBase):
+    """Records of the shop."""
+
+    def count(self):
+        return 1
+
+
 class TestDefinition:
+    def test_methods_a_tool_inherits_are_described_with_it(self):
+        assert sorted(functions(RecordsTool())) == ["count", "find"]
+        source = RecordsTool().description()
+        assert source.startswith("class RecordsTool(LookupMixin, HiddenBase):")
+        assert "class LookupMixin:" in source and "Finds a record by its name." in source
+        assert "class HiddenBase" not in source
+
     def test_the_description_defaults_to_the_class_source(self):
         source = SourceTool().description()
         assert source.startswith("class SourceTool(Tool):")
@@ -90,7 +115,7 @@ class TestDefinition:
         assert sorted(functions(DescribedTool())) == ["count"]
         assert sorted(functions(HELP)) == ["help"]
 
-    def test_a_method_cannot_take_a_name_evoca_calls(self):
+    def test_a_method_cannot_take_a_name_legion_calls(self):
         with pytest.raises(TypeError, match="summary is taken as the tool's summary"):
 
             class Broken(Tool):
@@ -155,7 +180,7 @@ class TestHelp:
         tools = [MathTool(), HELP]
         text = prompt.tool_help(tools, "MathTool")
         assert text == prompt.tool_reference(tools[0])
-        assert text in prompt.system_prompt(MathAgent, evoca.Config(), tools)
+        assert text in prompt.system_prompt(MathAgent, legion.Config(), tools)
 
     def test_help_describes_itself(self):
         text = prompt.tool_help([HELP], Help)
@@ -168,23 +193,23 @@ class TestHelp:
 
     @pytest.mark.parametrize("tool_docs", ["inline", "on_demand"])
     async def test_generated_code_reads_a_tool_reference(self, tool_docs):
-        agent = await evoca.start(MathAgent, tool_docs=tool_docs)
+        agent = await legion.start(MathAgent, tool_docs=tool_docs)
         for code in ("Help.help(MathTool)", 'Help.help("MathTool")'):
             text = await agent.eval(code)
             assert "### MathTool" in text and "performs math operations" in text
 
     async def test_generated_code_lists_the_tools(self):
-        agent = await evoca.start(ToolsAgent, tool_docs="on_demand")
+        agent = await legion.start(ToolsAgent, tool_docs="on_demand")
         text = await agent.eval("Help.help()")
         assert "- `MathTool` -" in text and "- `SummaryTool` -" in text and "- `Help` -" in text
 
     async def test_an_unknown_tool_is_named_and_the_list_returned(self):
-        agent = await evoca.start(MathAgent)
+        agent = await legion.start(MathAgent)
         text = await agent.eval('Help.help("Nope")')
         assert "No tool named" in text and "- `MathTool` -" in text
 
     async def test_no_help_function_takes_another_agent(self):
-        agent = await evoca.start(MathAgent)
+        agent = await legion.start(MathAgent)
         for code in ("Help.index(ToolsAgent)", "Help.tools", 'Help.help("SummaryTool")'):
             try:
                 text = await agent.eval(code)
@@ -200,7 +225,7 @@ class TestHumanTool:
 
             tools = [tool]
 
-        agent = await evoca.start(AskingAgent)
+        agent = await legion.start(AskingAgent)
         if action == "eval_and_continue":
             return await agent.eval(f"await HumanTool.ask({question!r})")
         return agent
@@ -217,7 +242,7 @@ class TestHumanTool:
         assert "fake answer" in text
         [(question, context)] = seen
         assert question == "tell me something"
-        assert context["agent_id"] == next(iter(evoca.agent._agents))
+        assert context["agent_id"] == next(iter(legion.agent._agents))
 
     async def test_a_plain_function_handler_works_too(self):
         assert "sync answer" in await self.ask(
@@ -231,7 +256,7 @@ class TestHumanTool:
             tools = [HumanTool(handler=lambda question, context: "answer")]
 
         model.answers(run_code("await HumanTool.ask('name?')"), reply("gave up"))
-        assert await evoca.execute(AskingAgent, "ask") == "gave up"
+        assert await legion.execute(AskingAgent, "ask") == "gave up"
         assert "must run under eval_and_continue" in model.requests[1]["messages"][-1].content
 
     async def test_needs_a_handler(self):
@@ -300,7 +325,7 @@ class TestAgentTool:
             return run_code('await AgentTool.call(ChildAgent, "child task")')
 
         model.answers_with(answer)
-        assert await evoca.execute(OwnerAgent, "parent task") == "child done"
+        assert await legion.execute(OwnerAgent, "parent task") == "child done"
 
     async def test_sub_agents_inherit_the_store_and_link_to_the_parent(self, model):
         def answer(messages):
@@ -310,7 +335,7 @@ class TestAgentTool:
 
         model.answers_with(answer)
         store = RecordingStore()
-        await evoca.execute(OwnerAgent, "parent task", store=store)
+        await legion.execute(OwnerAgent, "parent task", store=store)
         rows = {payload.agent_class.rsplit(".", 1)[-1]: payload for payload in await store.list(10)}
         assert rows["ChildAgent"].parent_agent_id == rows["OwnerAgent"].agent_id
         assert rows["ChildAgent"].conversation_state.messages[0].content == "child task"
@@ -327,7 +352,7 @@ class TestAgentTool:
             Rule({"ip": "x"}, Policy(window_seconds=60, max_agents=5)),
             Rule({"ip": "x", "tenant": "acme"}, Policy(window_seconds=1, max_agents=5)),
         ]
-        owner = await evoca.start(OwnerAgent, rate_limit=RateLimit(limiter=Limiter(), rules=rules))
+        owner = await legion.start(OwnerAgent, rate_limit=RateLimit(limiter=Limiter(), rules=rules))
         calls.clear()
         await owner.eval('await AgentTool.call(ChildAgent, "do work")')
         identities = [{"ip": "x"}, {"ip": "x", "tenant": "acme"}]
@@ -342,17 +367,15 @@ class TestAgentTool:
 
             tools = [AgentTool(agents=[ChildAgent]), _Reference(OtherAgent)]
 
-        agent = await evoca.start(Lead)
+        agent = await legion.start(Lead)
         with pytest.raises(
             EvalError, match="agent OtherAgent is not allowed; allowed agents: ChildAgent"
         ):
             await agent.eval('await AgentTool.call(OtherAgent, "hi")')
 
     async def test_a_cancelled_sub_agent_raises_in_the_code_and_can_be_caught(self, model):
-        from tests.conftest import continue_with
-
         model.answers_with(lambda messages: continue_with("1"))
-        agent = await evoca.start(OwnerAgent)
+        agent = await legion.start(OwnerAgent)
         with pytest.raises(EvalError, match="RuntimeError: MaxIterationsReached"):
             await agent.eval('await AgentTool.call(ChildAgent, "loop")')
         text = await agent.eval(
@@ -363,7 +386,7 @@ class TestAgentTool:
 
     async def test_one_sub_agent_conversation_spans_executions(self, model):
         model.answers_with(turn_count)
-        owner = await evoca.start(OwnerAgent)
+        owner = await legion.start(OwnerAgent)
         first = await owner.eval(
             'writer = await AgentTool.start(ChildAgent)\nawait AgentTool.call(writer, "draft")'
         )
@@ -372,7 +395,7 @@ class TestAgentTool:
 
     async def test_start_with_a_task_casts_it(self, model):
         model.answers_with(turn_count)
-        owner = await evoca.start(OwnerAgent)
+        owner = await legion.start(OwnerAgent)
         text = await owner.eval(
             'writer = await AgentTool.start(ChildAgent, "draft")\n'
             'await AgentTool.call(writer, "tighten")'
@@ -381,12 +404,12 @@ class TestAgentTool:
 
     async def test_parallel_runs_listed_agents_and_returns_answers_in_order(self, model):
         model.answers_with(lambda messages: reply(messages[-1].content.upper()))
-        owner = await evoca.start(OwnerAgent)
+        owner = await legion.start(OwnerAgent)
         text = await owner.eval('await AgentTool.parallel([(ChildAgent, "a"), [ChildAgent, "b"]])')
         assert "['A', 'B']" in text
 
     async def test_a_start_past_the_cap_is_refused_and_stop_frees_a_slot(self, model):
-        owner = await evoca.start(OwnerAgent, max_sub_agents=2)
+        owner = await legion.start(OwnerAgent, max_sub_agents=2)
         await owner.eval(
             "first = await AgentTool.start(ChildAgent)\nsecond = await AgentTool.start(ChildAgent)"
         )
@@ -398,18 +421,18 @@ class TestAgentTool:
             await owner.eval("await AgentTool.call(first, 'hi')")
 
     async def test_the_cap_comes_from_the_agent_config_or_configure(self, model):
-        owner = await evoca.start(SingleChildAgent)
+        owner = await legion.start(SingleChildAgent)
         await owner.eval("first = await AgentTool.start(ChildAgent)")
         with pytest.raises(EvalError, match="already runs 1 sub-agents"):
             await owner.eval("await AgentTool.start(ChildAgent)")
 
-        evoca.configure(max_sub_agents=0)
-        owner = await evoca.start(OwnerAgent)
+        legion.configure(max_sub_agents=0)
+        owner = await legion.start(OwnerAgent)
         with pytest.raises(EvalError, match="already runs 0 sub-agents"):
             await owner.eval("await AgentTool.start(ChildAgent)")
 
     async def test_parallel_refuses_more_tasks_than_the_cap_before_starting_any(self, model):
-        owner = await evoca.start(OwnerAgent, max_sub_agents=2)
+        owner = await legion.start(OwnerAgent, max_sub_agents=2)
         with pytest.raises(EvalError) as raised:
             await owner.eval(
                 'await AgentTool.parallel([(ChildAgent, "a"), (ChildAgent, "b"), (ChildAgent, "c")])'
@@ -418,13 +441,44 @@ class TestAgentTool:
         assert "max_sub_agents is 2" in str(raised.value)
         assert model.requests == []
 
+    async def test_gathered_one_off_calls_and_parallels_share_the_cap(self, model):
+        at_once = {"now": 0, "most": 0}
+
+        async def answer(messages):
+            at_once["now"] += 1
+            at_once["most"] = max(at_once["most"], at_once["now"])
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                at_once["now"] -= 1
+            return reply("done")
+
+        model.answers_with(answer)
+        owner = await legion.start(OwnerAgent, max_sub_agents=2)
+        calls = "[AgentTool.call(ChildAgent, 'task') for _ in range(6)]"
+        with pytest.raises(EvalError, match="already runs 2 sub-agents"):
+            await owner.eval(f"import asyncio\nawait asyncio.gather(*{calls})")
+        parallels = "[AgentTool.parallel([(ChildAgent, 'a'), (ChildAgent, 'b')]) for _ in range(3)]"
+        with pytest.raises(EvalError, match="already runs 2 sub-agents"):
+            await owner.eval(f"import asyncio\nawait asyncio.gather(*{parallels})")
+        assert at_once["most"] <= 2
+
+    async def test_long_lived_sub_agents_count_against_one_off_calls(self, model):
+        model.answers_with(lambda messages: reply("done"))
+        owner = await legion.start(SingleChildAgent)
+        await owner.eval("kept = await AgentTool.start(ChildAgent)")
+        with pytest.raises(EvalError, match="already runs 1 sub-agents"):
+            await owner.eval("await AgentTool.call(ChildAgent, 'task')")
+        await owner.eval("await AgentTool.stop(kept)")
+        assert "'done'" in await owner.eval("await AgentTool.call(ChildAgent, 'task')")
+
     async def test_only_the_owner_reaches_a_sub_agent_which_stops_with_it_mid_turn(self, model):
         async def never(messages):
             await asyncio.sleep(30)
 
         model.answers_with(never)
-        owner = await evoca.start(OwnerAgent)
-        other = await evoca.start(OwnerAgent)
+        owner = await legion.start(OwnerAgent)
+        other = await legion.start(OwnerAgent)
         await owner.eval('child = await AgentTool.start(ChildAgent, "draft")')
         [child] = running(owner)
         await wait_until(lambda: len(model.requests) == 1)
@@ -438,44 +492,77 @@ class TestAgentTool:
 
     async def test_a_turns_sub_agents_stop_when_it_ends_but_not_earlier_ones(self, model):
         model.answers(run_code("started = await AgentTool.start(ChildAgent)\nstarted"))
-        owner = await evoca.start(OwnerAgent)
+        owner = await legion.start(OwnerAgent)
         await owner.eval("kept = await AgentTool.start(ChildAgent)")
         [kept] = running(owner)
         started_id = await owner.call("start one")
-        await wait_until(lambda: evoca.lookup(started_id) is None)
+        await wait_until(lambda: legion.lookup(started_id) is None)
         assert kept.running
 
     async def test_sub_agents_run_on_when_variables_outlive_the_turn(self, model):
         model.answers(run_code("started = await AgentTool.start(ChildAgent)\nstarted"))
-        owner = await evoca.start(ConversationOwnerAgent)
+        owner = await legion.start(ConversationOwnerAgent)
         started_id = await owner.call("start one")
         await asyncio.sleep(0.1)
-        assert evoca.lookup(started_id) is not None
+        assert legion.lookup(started_id) is not None
 
     async def test_an_idle_sub_agent_stops_after_sub_agent_idle_timeout(self, model):
-        owner = await evoca.start(OwnerAgent, sub_agent_idle_timeout=0.05)
+        owner = await legion.start(OwnerAgent, sub_agent_idle_timeout=0.05)
         await owner.eval("child = await AgentTool.start(ChildAgent)")
         [child] = running(owner)
         await asyncio.wait_for(child.wait(), 1)
         assert owner.sub_agents == {}
 
-    async def test_a_sub_agent_outlives_an_eval_stopped_at_the_timeout(self, model):
-        owner = await evoca.start(OwnerAgent, sandbox_timeout=0.3)
+    async def test_a_sub_agent_stops_with_an_eval_stopped_at_the_timeout(self, model):
+        owner = await legion.start(OwnerAgent, sandbox_timeout=0.3)
         with pytest.raises(EvalError, match="timed out"):
             await owner.eval("child = await AgentTool.start(ChildAgent)\nwhile True:\n    pass")
-        [child] = running(owner)
-        await asyncio.sleep(0.1)
-        assert child.running
+        await wait_until(lambda: owner.sub_agents == {})
+
+    async def test_the_sub_agents_of_failed_code_stop_and_free_their_slots(self, model):
+        owner = await legion.start(ConversationOwnerAgent, max_sub_agents=1)
+        with pytest.raises(EvalError, match="ZeroDivisionError"):
+            await owner.eval("lost = await AgentTool.start(ChildAgent)\n1 / 0")
+        await wait_until(lambda: owner.sub_agents == {})
+        await owner.eval("kept = await AgentTool.start(ChildAgent)")
+        assert len(running(owner)) == 1
+
+    async def test_the_sub_agents_of_code_whose_step_is_not_saved_stop(self, model):
+        store = RecordingStore()
+        owner = await legion.start(ConversationOwnerAgent, store=store, agent_id="owner")
+        save = store.save
+
+        async def save_all_but_the_step(payload):
+            if payload.agent_id == "owner" and payload.conversation_state is not None:
+                raise OSError("the store is down")
+            await save(payload)
+
+        store.save = save_all_but_the_step
+        with pytest.raises(EvalError, match="could not be saved"):
+            await owner.eval("lost = await AgentTool.start(ChildAgent)")
+        await wait_until(lambda: owner.sub_agents == {})
+
+    async def test_a_turn_stops_the_sub_agents_of_its_failed_code_and_keeps_the_rest(self, model):
+        model.answers(
+            continue_with("kept = await AgentTool.start(ChildAgent)"),
+            continue_with("lost = await AgentTool.start(ChildAgent)\n1 / 0"),
+            reply("done"),
+        )
+        owner = await legion.start(ConversationOwnerAgent)
+        assert await owner.call("start two") == "done"
+        await wait_until(lambda: len(owner.sub_agents) == 1)
+        [kept_id] = owner.sub_agents
+        assert kept_id in await owner.eval("kept")
 
     async def test_a_one_off_sub_agent_dies_with_an_eval_stopped_at_the_timeout(self, model):
         async def never(messages):
             await asyncio.sleep(30)
 
         model.answers_with(never)
-        owner = await evoca.start(OwnerAgent, sandbox_timeout=0.2)
+        owner = await legion.start(OwnerAgent, sandbox_timeout=0.2)
         with pytest.raises(EvalError, match="timed out"):
             await owner.eval('await AgentTool.call(ChildAgent, "never finishes")')
-        await wait_until(lambda: list(evoca.agent._agents) == [owner.agent_id])
+        await wait_until(lambda: list(legion.agent._agents) == [owner.agent_id])
 
     async def test_a_rate_limited_start_raises_in_the_code_and_leaves_nothing(self, model):
         calls = []
@@ -495,7 +582,7 @@ class TestAgentTool:
 
         store = RecordingStore()
         policy = Policy(window_seconds=60, max_agents=1, max_running_agents=1)
-        owner = await evoca.start(
+        owner = await legion.start(
             OwnerAgent,
             store=store,
             agent_id="owner-limited",
@@ -509,7 +596,7 @@ class TestAgentTool:
         child_id, [child_rule] = calls[-1]
         assert child_id != "owner-limited"
         assert child_rule.policy.max_running_agents is None
-        assert owner.sub_agents == {} and evoca.lookup(child_id) is None
+        assert owner.sub_agents == {} and legion.lookup(child_id) is None
         assert await store.get(child_id) is None
 
 

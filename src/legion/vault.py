@@ -1,22 +1,23 @@
 """Request-scoped values for tools, out of reach of generated code.
 
 A vault is a set of named values that follows the flow of a request the way
-`contextvars` do: whatever is put here before an agent starts is visible to
-the agent's tools, to its sub-agents and to everything they call, and never
-to the code the model writes, which runs in another process and can only
-call tool methods.
+`contextvars` do: whatever is put here before a call to an agent is visible
+to the tools that call runs, to the sub-agents they call and to everything
+those call, and never to the code the model writes, which runs in another
+process and can only call tool methods. A long-lived agent shared by
+several callers sees each caller's values in turn, never a mix.
 
     vault.put("current_user", user)
-    answer = await evoca.execute(SupportAgent, "Where is my order?")
+    answer = await legion.execute(SupportAgent, "Where is my order?")
 
     class OrdersTool(Tool):
         def my_orders(self):
             return orders.list(vault.get("current_user"))
 
 Your own `contextvars.ContextVar`s travel the same way; the vault is for
-values handed over explicitly, with `start(..., vault={...})` when the agent
-is started away from the request, or with `agent.eval(..., vault={...})` for
-one call.
+values handed over explicitly, with `start(..., vault={...})` for every
+request when the agent is started away from the code that holds them, or
+with `agent.eval(..., vault={...})` for one call.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from types import MappingProxyType
 from typing import Any
 
 _values: contextvars.ContextVar[Mapping[str, Any]] = contextvars.ContextVar(
-    "evoca_vault", default=MappingProxyType({})
+    "legion_vault", default=MappingProxyType({})
 )
 
 

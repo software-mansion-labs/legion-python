@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import socket
@@ -15,12 +16,24 @@ import pytest
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.auth.provider import AccessToken
 
-import evoca
-from evoca import Agent, AgentTool, EvalError, HumanTool, Policy, RateLimit, RateLimitExceeded, Rule
-from evoca.mcp import MCPServer, SessionContext
-from evoca.sandbox import PythonSandbox
+import legion
+from legion import (
+    Agent,
+    AgentTool,
+    EvalError,
+    HumanTool,
+    Policy,
+    RateLimit,
+    RateLimitExceeded,
+    Rule,
+    Tool,
+)
+from legion.mcp import MCPServer, SessionContext, _EvaluationSlots, _Slot
+from legion.sandbox import PythonSandbox
 from tests.support import (
+    ClaimingStore,
     LocalTool,
     MathAgent,
     MathTool,
@@ -29,6 +42,78 @@ from tests.support import (
     VaultAgent,
     wait_until,
 )
+
+request_token: contextvars.ContextVar[str] = contextvars.ContextVar("token", default="none")
+
+
+class TokenTool(Tool):
+    """Reports the token of the request it runs for."""
+
+    def token(self):
+        return request_token.get()
+
+
+class TokenAgent(Agent):
+    """Agent whose tool reads the request's token."""
+
+    tools = [TokenTool]
+
+
+class HoldTool(Tool):
+    """Holds its evaluation open for a moment and counts how many do at once."""
+
+    running = 0
+    most = 0
+
+    async def hold(self):
+        HoldTool.running += 1
+        HoldTool.most = max(HoldTool.most, HoldTool.running)
+        try:
+            await asyncio.sleep(0.1)
+        finally:
+            HoldTool.running -= 1
+
+
+class HoldAgent(Agent):
+    """Agent whose evaluations take a moment."""
+
+    tools = [HoldTool]
+
+
+class GateTool(Tool):
+    """Holds its evaluation open until the test opens the gate, and records who came in."""
+
+    gate = asyncio.Event()
+    inside: list[str] = []
+    entered: list[str] = []
+
+    @classmethod
+    def reset(cls):
+        cls.gate = asyncio.Event()
+        cls.inside = []
+        cls.entered = []
+
+    async def enter(self, who):
+        GateTool.entered.append(who)
+        GateTool.inside.append(who)
+        try:
+            await GateTool.gate.wait()
+        finally:
+            GateTool.inside.remove(who)
+
+
+class GateAgent(Agent):
+    """Agent whose evaluations wait at a gate."""
+
+    tools = [GateTool]
+
+
+class SlowStore(RecordingStore):
+    """A store that takes a moment to answer, as one over a network does."""
+
+    async def get(self, agent_id):
+        await asyncio.sleep(0.01)
+        return await super().get(agent_id)
 
 
 class ConfiguredAgent(Agent):
@@ -105,6 +190,11 @@ def session(session_id="session-1", **headers):
     return SessionContext(session_id=session_id, headers={"host": "test", **headers})
 
 
+def token_session(session_id, subject):
+    token = AccessToken(token=f"token-{session_id}", client_id="host", scopes=[], subject=subject)
+    return SessionContext(session_id=session_id, headers={"host": "test"}, access_token=token)
+
+
 def math_server(**options):
     return MCPServer(MathAgent, name="math", version="1.2.3", **options)
 
@@ -158,20 +248,20 @@ class TestWhatTheHostReads:
         assert "Variables do not persist between calls." in configured.repl_description
 
     def test_the_default_texts_fit_what_claude_code_reads(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             server = math_server()
         assert caplog.text == ""
         assert len(server.instructions) < 2048 and len(server.repl_description) < 2048
 
     def test_oversize_instructions_draw_a_warning_naming_what_is_lost(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             MCPServer(VerboseAgent, name="verbose", version="1")
         assert "verbose: server instructions are" in caplog.text
         assert "cap them at 2048" in caplog.text and "stop reading after" in caplog.text
         assert "drops the sections: Available Tools" in caplog.text
 
     def test_a_roomy_or_absent_budget_is_quiet(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             MCPServer(VerboseAgent, name="roomy", version="1", instructions_budget=100_000)
             MCPServer(VerboseAgent, name="unchecked", version="1", instructions_budget=None)
         assert caplog.text == ""
@@ -211,16 +301,16 @@ class TestHelp:
     async def test_is_a_span_naming_the_tool_and_the_agent_once_there_is_one(self, events):
         server = math_server()
         await server.help("MathTool", session("session-9"))
-        start = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.start")
+        start = next(metadata for name, _, metadata in events if name == "legion.mcp.call.start")
         assert start["agent"] is MathAgent and start["agent_id"] is None
         assert (start["session_id"], start["tool"]) == ("session-9", "MathTool")
-        stop = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.stop")
+        stop = next(metadata for name, _, metadata in events if name == "legion.mcp.call.stop")
         assert stop["success"] is True
 
         events.clear()
         named = user_server(RecordingStore())
         await named.help(None, session(**{"x-user": "alice"}))
-        start = next(metadata for name, _, metadata in events if name == "evoca.mcp.call.start")
+        start = next(metadata for name, _, metadata in events if name == "legion.mcp.call.start")
         assert (start["agent_id"], start["tool"]) == ("mcp:user:alice", None)
 
 
@@ -243,7 +333,7 @@ class TestToolsLeftOut:
 
     async def test_an_agent_started_elsewhere_serves_mcp_calls_without_them_and_keeps_them(self):
         store = RecordingStore()
-        agent = await evoca.start(DelegatingAgent, store=store, agent_id="mcp:user:preset")
+        agent = await legion.start(DelegatingAgent, store=store, agent_id="mcp:user:preset")
         server = MCPServer(
             DelegatingAgent,
             name="preset",
@@ -290,6 +380,142 @@ class TestAnonymousSessions:
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", session())
 
+    async def test_tools_see_the_context_of_each_call_not_of_the_first(self):
+        server = MCPServer(TokenAgent, name="tokens", version="1")
+        request_token.set("admin")
+        assert "'admin'" in await server.repl("TokenTool.token()", session())
+        request_token.set("read-only")
+        assert "'read-only'" in await server.repl("TokenTool.token()", session())
+
+    async def test_a_stopped_agent_is_forgotten_with_its_session(self):
+        server = math_server(session=lambda context: {"idle_timeout": 0.05})
+        await server.repl("1", session())
+        await asyncio.wait_for(server.anonymous_agent("session-1").wait(), 1)
+        await asyncio.sleep(0)
+        assert server._anonymous == {}
+
+    async def test_concurrent_first_calls_of_a_session_share_one_agent(self):
+        server = math_server(session=lambda context: {"store": SlowStore()})
+        await asyncio.gather(*(server.repl(f"x{index} = {index}", session()) for index in range(3)))
+        assert "```\n3\n```" in await server.repl("x0 + x1 + x2", session())
+        assert len(legion.agent._agents) == 1
+
+    async def test_anonymous_agents_are_saved_only_to_a_store_session_names(self):
+        configured = RecordingStore()
+        legion.configure(store=configured)
+        await math_server().repl("x = 1", session("first"))
+        assert configured.writes == []
+        named = RecordingStore()
+        await math_server(session=lambda context: {"store": named}).repl("x = 1", session("second"))
+        assert named.writes and configured.writes == []
+
+    async def test_usage_limits_on_an_anonymous_agent_need_the_limiters_store(self):
+        limiter = legion.InMemoryRateLimiter()
+        rule = Rule({"ip": "203.0.113.42"}, Policy(window_seconds=60, max_evals=1))
+
+        def pick(context, store=None):
+            options = {"rate_limit": RateLimit(limiter=limiter, rules=[rule])}
+            return {**options, "store": store} if store else options
+
+        with pytest.raises(ValueError, match="need the agent's store to be the limiter's"):
+            await math_server(session=pick).repl("1", session("first"))
+        limited = math_server(session=lambda context: pick(context, limiter.store))
+        await limited.repl("1", session("second"))
+        with pytest.raises(EvalError, match=r"Rate limit exceeded \(max_evals\)"):
+            await limited.repl("2", session("second"))
+
+    async def test_evaluations_past_the_cap_wait_for_a_free_slot(self):
+        HoldTool.running = HoldTool.most = 0
+        server = MCPServer(HoldAgent, name="hold", version="1", max_concurrent_evaluations=2)
+        await asyncio.gather(
+            *(
+                server.repl("await HoldTool.hold()", session(f"session-{index}"))
+                for index in range(5)
+            )
+        )
+        assert HoldTool.most == 2
+
+    async def test_a_call_that_times_out_keeps_its_slot_until_its_code_ends(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent, name="gate", version="1", max_concurrent_evaluations=1, request_timeout=0.5
+        )
+        with pytest.raises(EvalError, match="It may still finish"):
+            await server.repl("await GateTool.enter('first')", session("first"))
+        with pytest.raises(EvalError, match="its code did not run; send it again"):
+            await server.repl("await GateTool.enter('second')", session("second"))
+        assert GateTool.inside == ["first"]
+        GateTool.gate.set()
+        await wait_until(lambda: GateTool.inside == [])
+        assert "```\n2\n```" in await server.repl("1 + 1", session("third"))
+        assert GateTool.entered == ["first"]
+
+    async def test_one_principal_holds_at_most_half_the_slots(self):
+        GateTool.reset()
+        server = MCPServer(GateAgent, name="gate", version="1", max_concurrent_evaluations=4)
+        callers = [("alice", 0), ("alice", 1), ("alice", 2), ("bob", 0), ("bob", 1)]
+        calls = [
+            asyncio.create_task(
+                server.repl(f"await GateTool.enter('{who}')", token_session(f"{who}-{index}", who))
+            )
+            for who, index in callers
+        ]
+        await wait_until(lambda: len(GateTool.inside) == 4)
+        await asyncio.sleep(0.05)
+        assert sorted(GateTool.inside) == ["alice", "alice", "bob", "bob"]
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
+        assert sorted(GateTool.entered) == ["alice"] * 3 + ["bob"] * 2
+
+    async def test_calls_without_a_principal_may_take_every_slot(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=3,
+            max_evaluations_per_principal=1,
+        )
+        calls = [
+            asyncio.create_task(server.repl("await GateTool.enter('nobody')", session(f"s{index}")))
+            for index in range(3)
+        ]
+        await wait_until(lambda: len(GateTool.inside) == 3)
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
+
+    async def test_a_principal_over_its_cap_waits_for_its_own_slot(self):
+        GateTool.reset()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=3,
+            max_evaluations_per_principal=1,
+            request_timeout=1,
+        )
+        first = asyncio.create_task(
+            server.repl("await GateTool.enter('alice')", token_session("alice-0", "alice"))
+        )
+        await wait_until(lambda: GateTool.inside == ["alice"])
+        with pytest.raises(EvalError, match="its code did not run"):
+            await server.repl("await GateTool.enter('alice')", token_session("alice-1", "alice"))
+        assert "```\n2\n```" in await server.repl("1 + 1", token_session("bob-0", "bob"))
+        with pytest.raises(EvalError, match="It may still finish"):
+            await first
+        GateTool.gate.set()
+        await wait_until(lambda: GateTool.inside == [])
+        assert GateTool.entered == ["alice"]
+
+    def test_the_per_principal_cap_is_a_positive_integer(self):
+        for value in (0, -1, True, 1.5):
+            with pytest.raises(ValueError, match="max_evaluations_per_principal"):
+                MCPServer(MathAgent, name="m", version="1", max_evaluations_per_principal=value)
+
+    async def test_a_single_slot_still_serves_a_principal(self):
+        server = math_server(max_concurrent_evaluations=1)
+        assert "```\n2\n```" in await server.repl("1 + 1", token_session("s", "alice"))
+
     async def test_anonymous_agents_default_to_a_thirty_minute_idle_timeout(self):
         server = math_server()
         await server.repl("1", session())
@@ -302,7 +528,7 @@ class TestAnonymousSessions:
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", sessionless)
         await asyncio.sleep(0.05)
-        assert evoca.agent._agents == {}
+        assert legion.agent._agents == {}
 
     async def test_stdio_has_one_caller_and_one_agent(self):
         server = math_server()
@@ -310,7 +536,7 @@ class TestAnonymousSessions:
         assert "```\n1\n```" in await server.repl("x")
         await server.end_session(None)
         await asyncio.sleep(0.05)
-        assert evoca.agent._agents == {}
+        assert legion.agent._agents == {}
 
     async def test_every_call_is_a_span_naming_the_session_and_the_agent(self, events):
         server = math_server()
@@ -319,7 +545,7 @@ class TestAnonymousSessions:
             await server.repl("1 +", session("session-7"))
         agent_id = server.anonymous_agent("session-7").agent_id
         spans = [
-            (name, metadata) for name, _, metadata in events if name.startswith("evoca.mcp.call")
+            (name, metadata) for name, _, metadata in events if name.startswith("legion.mcp.call")
         ]
         assert [name.rsplit(".", 1)[-1] for name, _ in spans] == ["start", "stop", "start", "stop"]
         first_start, first_stop, _, second_stop = (metadata for _, metadata in spans)
@@ -349,7 +575,24 @@ class TestAnonymousSessions:
             EvalError, match=r"Rate limit exceeded \(max_evals\)\. Try again later\."
         ):
             await server.repl("1", session())
-        assert server.anonymous_agent("session-1") is None and evoca.agent._agents == {}
+        assert server.anonymous_agent("session-1") is None and legion.agent._agents == {}
+
+
+class TestEvaluationSlots:
+    async def test_a_waiter_cancelled_as_a_slot_frees_leaves_it_to_the_next(self):
+        slots = _EvaluationSlots(1, 1)
+        holder = _Slot(slots, ("host", None, "alice"))
+        assert await holder.take()
+        waiter = _Slot(slots, ("host", None, "bob"))
+        waiting = asyncio.create_task(waiter.take())
+        await asyncio.sleep(0)
+        # In one pass, before the waiter's task runs again: its agent is
+        # cancelled as the holder's code ends.
+        waiting.cancel()
+        holder.give_back()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert await asyncio.wait_for(_Slot(slots, ("host", None, "carol")).take(), 1)
 
 
 class TestNamedSessions:
@@ -359,7 +602,7 @@ class TestNamedSessions:
         assert "42" in await server.repl("x + 2", session("second-host", **{"x-user": "alice"}))
         with pytest.raises(EvalError, match="NameError"):
             await server.repl("x", session("third-host", **{"x-user": "bob"}))
-        assert evoca.lookup("mcp:user:alice") is not evoca.lookup("mcp:user:bob")
+        assert legion.lookup("mcp:user:alice") is not legion.lookup("mcp:user:bob")
 
     async def test_every_call_is_saved_as_a_step_of_the_users_conversation(self):
         store = RecordingStore()
@@ -420,12 +663,40 @@ class TestNamedSessions:
         )
         await asyncio.sleep(0.05)
         queued = asyncio.create_task(server.repl("ran = True", session("host-2")))
-        for call in (slow, queued):
-            with pytest.raises(EvalError, match=r"The call timed out after 200 ms\."):
-                await call
+        with pytest.raises(EvalError, match=r"timed out after 200 ms\. It may still finish"):
+            await slow
+        with pytest.raises(
+            EvalError,
+            match=r"timed out after 200 ms while it waited for its turn, and its code did not run",
+        ):
+            await queued
         await asyncio.sleep(0.3)
         text = await server.repl("slow_done, 'ran' in locals()", session("host-1"))
         assert "(True, False)" in text
+
+    async def test_calls_queued_behind_a_busy_agent_hold_no_slot(self):
+        GateTool.reset()
+        store = RecordingStore()
+        server = MCPServer(
+            GateAgent,
+            name="gate",
+            version="1",
+            max_concurrent_evaluations=2,
+            session=lambda context: {
+                "store": store,
+                "agent_id": f"mcp:user:{context.headers['x-user']}",
+            },
+        )
+        alice = [session(f"alice-{index}", **{"x-user": "alice"}) for index in range(2)]
+        calls = [
+            asyncio.create_task(server.repl("await GateTool.enter('alice')", context))
+            for context in alice
+        ]
+        await wait_until(lambda: GateTool.inside == ["alice"])
+        bob = session("bob", **{"x-user": "bob"})
+        assert "```\n2\n```" in await asyncio.wait_for(server.repl("1 + 1", bob), 5)
+        GateTool.gate.set()
+        await asyncio.gather(*calls)
 
     async def test_an_agent_stopped_for_idleness_continues_from_the_store(self):
         store = RecordingStore()
@@ -437,10 +708,10 @@ class TestNamedSessions:
             }
         )
         await server.repl("x = 41", session())
-        first = evoca.lookup("mcp:user:short")
+        first = legion.lookup("mcp:user:short")
         await asyncio.wait_for(first.wait(), 1)
         assert "42" in await server.repl("x + 1", session())
-        assert evoca.lookup("mcp:user:short") is not first
+        assert legion.lookup("mcp:user:short") is not first
 
     async def test_a_step_that_cannot_be_saved_is_an_error_and_is_forgotten(self):
         store = RecordingStore()
@@ -459,11 +730,11 @@ class TestNamedSessions:
         server = user_server(RecordingStore())
         await server.repl("1", session(**{"x-user": "erin"}))
         await server.end_session("session-1")
-        assert evoca.lookup("mcp:user:erin").running
+        assert legion.lookup("mcp:user:erin").running
 
     async def test_a_named_agent_of_another_class_refuses_calls(self):
         store = RecordingStore()
-        await evoca.start(VaultAgent, store=store, agent_id="mcp:user:preset")
+        await legion.start(VaultAgent, store=store, agent_id="mcp:user:preset")
         server = math_server(
             session=lambda context: {"store": store, "agent_id": "mcp:user:preset"}
         )
@@ -474,7 +745,7 @@ class TestNamedSessions:
 
     async def test_a_stored_conversation_of_another_class_is_not_taken_over(self):
         store = RecordingStore()
-        agent = await evoca.start(VaultAgent, store=store, agent_id="mcp:user:preset")
+        agent = await legion.start(VaultAgent, store=store, agent_id="mcp:user:preset")
         await agent.eval("secret = 42")
         await agent.stop()
         server = math_server(
@@ -483,6 +754,56 @@ class TestNamedSessions:
         with pytest.raises(EvalError, match="holds a conversation of tests.support.VaultAgent"):
             await server.repl("secret", session())
         assert (await store.get("mcp:user:preset")).agent_class == "tests.support.VaultAgent"
+
+    async def test_an_agent_another_process_is_running_a_turn_of_is_an_error(self):
+        store = ClaimingStore()
+        store.elsewhere.add("mcp:user:busy")
+        server = math_server(session=lambda context: {"store": store, "agent_id": "mcp:user:busy"})
+        with pytest.raises(EvalError, match="Another process is running a turn"):
+            await server.repl("1", session())
+        assert store.writes == [] and legion.lookup("mcp:user:busy") is None
+
+    async def test_an_agent_keeps_the_last_40_messages_and_its_usage_follows_them(self):
+        store = RecordingStore()
+        server = math_server(session=lambda context: {"store": store, "agent_id": "mcp:user:long"})
+        for index in range(25):
+            await server.repl(f"step = {index}", session())
+        state = (await store.get("mcp:user:long")).conversation_state
+        assert len(state.messages) == 40
+        assert '"step = 5"' in state.messages[0].content
+        usage = (await store.get("mcp:user:long")).usage
+        assert [entry["message_index"] for entry in usage] == [None] * 5 + list(range(0, 40, 2))
+        assert len(legion.lookup("mcp:user:long").messages) == 41
+
+    async def test_variables_are_held_to_a_megabyte_unless_settings_say_otherwise(self):
+        roomy = type(
+            "RoomyAgent",
+            (MathAgent,),
+            {"__doc__": "Roomy.", "config": {"max_bindings_bytes": None}},
+        )
+        big = "x = 'a' * 2_000_000\nlen(x)"
+        with pytest.raises(EvalError, match="over the 1000000 byte limit"):
+            await math_server().repl(big, session("tight"))
+        assert "2000000" in await MCPServer(roomy, name="r", version="1").repl(big, session("a"))
+        lifted = math_server(session=lambda context: {"max_bindings_bytes": 5_000_000})
+        assert "2000000" in await lifted.repl(big, session("b"))
+        legion.configure(max_bindings_bytes=5_000_000)
+        assert "2000000" in await math_server().repl(big, session("c"))
+
+    def test_http_sessions_are_capped_at_100_unless_told_otherwise(self, monkeypatch):
+        from mcp.server.lowlevel import Server
+
+        given = []
+        serve_http = Server.streamable_http_app
+
+        def recording(self, **options):
+            given.append(options.get("max_sessions"))
+            return serve_http(self, **options)
+
+        monkeypatch.setattr(Server, "streamable_http_app", recording)
+        math_server().streamable_http_app()
+        math_server().streamable_http_app(max_sessions=5)
+        assert given == [100, 5]
 
     async def test_session_may_be_async(self):
         async def pick(context):
@@ -525,6 +846,35 @@ async def with_headers(url: str, headers: dict[str, str]):
         Client(streamable_http_client(url, http_client=http_client)) as client,
     ):
         yield client
+
+
+def modern_call(url: str, code: str, session_id: str | None) -> tuple[int, str]:
+    """A `repl` call on the 2026-07-28 revision, which the SDK serves without a session check."""
+    version = "2026-07-28"
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "repl",
+            "arguments": {"code": code},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    }
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": version,
+        "mcp-method": "tools/call",
+        "mcp-name": "repl",
+    }
+    if session_id is not None:
+        headers["mcp-session-id"] = session_id
+    response = httpx2.post(url, content=json.dumps(body), headers=headers, timeout=10)
+    return response.status_code, response.text
 
 
 def text_of(result) -> str:
@@ -602,7 +952,57 @@ class TestOverHttp:
             other = await second.call_tool("repl", {"code": "x"})
             assert other.is_error and "NameError" in text_of(other)
             assert len(server._anonymous) == 2
-        await wait_until(lambda: server._anonymous == {} and evoca.agent._agents == {})
+        await wait_until(lambda: server._anonymous == {} and legion.agent._agents == {})
+
+    async def test_a_session_id_the_sdk_did_not_check_reaches_no_sessions_agent(self, serve):
+        sessions = []
+
+        def pick(context):
+            sessions.append(context.session_id)
+            return {}
+
+        server = math_server(session=pick)
+        url = await serve(server, json_response=True)
+        async with Client(url) as client:
+            await client.call_tool("repl", {"code": "secret = 'alice'"})
+            [alice] = sessions
+            status, text = await asyncio.to_thread(modern_call, url, "secret", alice)
+            assert status == 200 and "NameError" in text and "'alice'" not in text
+            for index in range(3):
+                await asyncio.to_thread(modern_call, url, "y = 1", f"made-up-{index}")
+            assert sessions[1:] == [None] * 4
+            assert list(server._anonymous) == [alice]
+
+    async def test_a_delete_the_sdk_refuses_leaves_the_session_running(self, serve):
+        from mcp.server.auth.provider import AccessToken
+        from mcp.server.auth.settings import AuthSettings
+
+        class Verifier:
+            async def verify_token(self, token):
+                if token != "good-token":
+                    return None
+                return AccessToken(token=token, client_id="client", scopes=["repl"], subject="judy")
+
+        sessions = []
+        server = math_server(session=lambda context: sessions.append(context.session_id) or {})
+        url = await serve(
+            server,
+            token_verifier=Verifier(),
+            auth=AuthSettings(
+                issuer_url="https://auth.example.com",
+                resource_server_url="http://127.0.0.1/mcp",
+                required_scopes=["repl"],
+                validate_token_resource=False,
+            ),
+        )
+        async with with_headers(url, {"authorization": "Bearer good-token"}) as client:
+            await client.call_tool("repl", {"code": "x = 1"})
+            refused = await asyncio.to_thread(
+                httpx2.delete, url, headers={"mcp-session-id": sessions[0]}, timeout=5
+            )
+            assert refused.status_code == 401
+            assert server.anonymous_agent(sessions[0]) is not None
+            assert "```\n1\n```" in text_of(await client.call_tool("repl", {"code": "x"}))
 
     async def test_tools_read_what_session_put_in_the_vault(self, serve):
         seen = []
@@ -648,7 +1048,7 @@ class TestOverHttp:
 
     async def test_serving_without_a_token_verifier_warns_once(self, caplog):
         server = math_server()
-        with caplog.at_level(logging.WARNING, logger="evoca"):
+        with caplog.at_level(logging.WARNING, logger="legion"):
             server.streamable_http_app()
             server.streamable_http_app()
         assert caplog.text.count("without a token_verifier") == 1

@@ -23,9 +23,10 @@ class AgentTool(Tool):
 
     A sub-agent inherits the calling agent's store, rate limit, vault and
     context variables. Two settings of the calling agent's config bound its
-    sub-agents: `max_sub_agents`, how many long-lived ones may run at once
-    and how many tasks one `parallel` takes, and `sub_agent_idle_timeout`,
-    how long a long-lived one may go without a message before it stops.
+    sub-agents: `max_sub_agents`, how many may run at once, one-off calls,
+    `parallel` tasks and long-lived ones together, and
+    `sub_agent_idle_timeout`, how long a long-lived one may go without a
+    message before it stops.
 
     Blocking calls run inside the calling agent's evaluation, so the whole
     sub-agent run counts against its `sandbox_timeout` (60 seconds by
@@ -59,12 +60,13 @@ class AgentTool(Tool):
         With a class, the sub-agent runs to completion and is discarded. With
         an id, the sub-agent continues its conversation. Raises when the
         sub-agent could not finish, when the class is not in the allowed
-        list, or when this agent has no running sub-agent with that id.
+        list, when this agent already runs its `max_sub_agents`, or when it
+        has no running sub-agent with that id.
         """
         from .. import runs
 
         if isinstance(agent, type):
-            return await runs.execute(self._allowed(agent), task)
+            return await runs.execute(self._allowed(agent), task, _owner=_owner())
         return await self._owned(agent).call(task)
 
     async def start(self, agent: Any, task: Any = None) -> str:
@@ -88,14 +90,6 @@ class AgentTool(Tool):
 
         agent_class = self._allowed(agent)
         owner = _owner()
-        limit = owner.effective_config.max_sub_agents
-        running = sum(1 for sub_agent in owner.sub_agents.values() if sub_agent.running)
-        if running >= limit:
-            raise ValueError(
-                f"this agent already runs {running} sub-agents, as many as it may "
-                "(max_sub_agents); stop one with stop() first"
-            )
-
         sub_agent = await agents.start(
             agent_class,
             idle_timeout=owner.effective_config.sub_agent_idle_timeout,
@@ -118,7 +112,8 @@ class AgentTool(Tool):
 
         `tasks` is a list of `(agent_class, task)` pairs. Raises when any of
         them could not finish, when a class is not in the allowed list, or
-        when there are more tasks than the agent's `max_sub_agents`.
+        when there are more tasks than the agent's `max_sub_agents` leaves
+        room for.
         """
         from .. import runs
 
@@ -128,13 +123,14 @@ class AgentTool(Tool):
                 raise ValueError(f"expected (agent, task) pairs, got: {pair!r}")
             pairs.append((self._allowed(pair[0]), pair[1]))
 
-        limit = _owner().effective_config.max_sub_agents
+        owner = _owner()
+        limit = owner.effective_config.max_sub_agents
         if len(pairs) > limit:
             raise ValueError(
                 f"parallel() got {len(pairs)} tasks, more than this agent may run at once "
                 f"(max_sub_agents is {limit}); split them across calls"
             )
-        return await runs.parallel(pairs, timeout=timeout)
+        return await runs.parallel(pairs, timeout=timeout, _owner=owner)
 
     def _allowed(self, agent_class: Any) -> type:
         if agent_class not in self._agents:
