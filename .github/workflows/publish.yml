@@ -1,0 +1,113 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, like 0.1.0 or 0.2.0rc1. The same one pyproject.toml and CHANGELOG.md carry.
+        type: string
+        required: true
+      dry-run:
+        description: Dry run - builds and checks the package, publishes nothing and pushes no tag.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.13"
+  VERSION: ${{ inputs.version }}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build and check
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Holds no OIDC token, but the publish job trusts what it builds, so no cache.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Check the version against pyproject.toml, CHANGELOG.md and the tags
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]; then
+            echo "::error::$VERSION is not a version like 0.1.0 or 0.2.0rc1"
+            exit 1
+          fi
+          project_version=$(uv version --short)
+          if [ "$project_version" != "$VERSION" ]; then
+            echo "::error::pyproject.toml has version $project_version, not $VERSION"
+            exit 1
+          fi
+          if ! grep -Eq "^## v${VERSION//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no dated '## v$VERSION - YYYY-MM-DD' heading"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::the tag v$VERSION exists already"
+            exit 1
+          fi
+      - run: uv build
+      - name: Check the files PyPI will get
+        run: |
+          ls dist/swmansion_legion-"$VERSION".tar.gz dist/swmansion_legion-"$VERSION"-py3-none-any.whl
+          uvx twine@7.0.0 check --strict dist/*
+      - name: Run the built wheel in a clean environment, without and with its extras
+        run: |
+          wheel="file://$PWD/$(ls dist/swmansion_legion-*.whl)"
+          uv run --isolated --no-project --with "swmansion-legion @ $wheel" \
+            python -I .github/workflows/check_wheel.py
+          uv run --isolated --no-project --with "swmansion-legion[mcp,openai,postgres] @ $wheel" \
+            python -I .github/workflows/check_wheel.py --extras
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # PyPI's trusted publisher names this workflow and this environment.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/swmansion-legion/${{ inputs.version }}/
+    permissions:
+      id-token: write # trusted publishing and attestations
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  tag:
+    name: Tag the release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # pushes the release tag
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
