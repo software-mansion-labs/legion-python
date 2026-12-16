@@ -33,8 +33,10 @@ class Tool:
 
     When an evaluation runs out of time, an `async` method is cancelled where
     it awaits. A plain method cannot be: its thread runs on to the end, its
-    result is dropped, and the model may call it again meanwhile. Make a
-    method that can block for long, or that must not run twice, `async`.
+    result is dropped, and the model may call it again meanwhile. Until it
+    returns, it keeps its evaluation's slot taken, so the evaluations after
+    it may have to wait (see `legion.evaluation_slots`). Make a method that
+    can block for long, or that must not run twice, `async`.
 
     Override `description` to hand the model a hand-written reference instead
     of the source, and `summary` for the one line that stands for the tool

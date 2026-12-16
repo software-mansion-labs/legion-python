@@ -94,8 +94,8 @@ Before you expose it, add authorization. Until then, tools see no user and anyon
 
 ## Features
 
-- **Tools.** Any subclass of `Tool` is a tool. The agent reads its source and docstrings, so there's no schema to keep in sync. Every public method is callable and its result can reach the LLM, so keep each tool a small facade that returns plain data. Methods may be `async`; the agent's code can run several of those at once.
-- **Sandbox.** Agents write Python that runs in [Monty](https://github.com/pydantic/monty), an interpreter built for model-written code: it has no filesystem, network, environment or imports of your packages, and each evaluation runs in a worker process of its own with time and memory limits. Your tools are the only way out. It is a subset of Python - no class inheritance, generators or third-party packages - and the agent is told so. `legion.sandbox.Sandbox` is the interface for adding another language.
+- **Tools.** Any subclass of `Tool` is a tool. The agent reads its source and docstrings, so there's no schema to keep in sync. Every public method is callable and its result can reach the LLM, so keep each tool a small facade that returns plain data. Methods may be `async`; the agent's code can run several of those at once, up to 32 at a time.
+- **Sandbox.** Agents write Python that runs in [Monty](https://github.com/pydantic/monty), an interpreter built for model-written code: it has no filesystem, network, environment or imports of your packages, and each evaluation runs in a worker process of its own with limits on time, memory and tool calls. Your tools are the only way out. It is a subset of Python - no class inheritance, generators or third-party packages - and the agent is told so. `legion.sandbox.Sandbox` is the interface for adding another language.
 - **Authorization.** Tools read the current user from `legion.vault`, or from your own `contextvars`, and authorize each call themselves, as a request handler would. Generated code can't read or change either, so it can't act as someone else or get at credentials kept there. It still picks the arguments, so check them: `track(order_id)` above passes the user along so `orders.tracking` can refuse someone else's order.
 - **Long-lived agents.** `legion.start` starts an agent that keeps its conversation across calls to `agent.call`. Agents are asyncio tasks that handle one request at a time; `agent.stop()` or an `idle_timeout` ends them.
 - **Sub-agents.** With `AgentTool`, an agent's code hands subtasks to other agents, one at a time or in parallel. To split the work in your own code rather than leave it to the LLM, `legion.parallel` runs several agents at once and `legion.pipeline` feeds each agent's answer to the next. `HumanTool` lets an agent ask a person mid-run.
@@ -132,6 +132,14 @@ llm.register("lmstudio", OpenAIProvider(base_url="http://localhost:1234/v1", api
 ```
 
 See `legion.Config` for the other options, and `legion.Agent` for what an agent class can define, like `system_prompt` and `output_schema`.
+
+Generated code makes at most 1,000 tool calls per execution; set `sandbox_max_tool_calls` to change that, or `None` to lift it. The process runs at most one evaluation per CPU at once, and one principal, such as an MCP caller, half of them. Those two caps belong to the whole process, so they are set with `legion.configure`, not per agent:
+
+```python
+legion.configure(max_concurrent_evaluations=16, max_evaluations_per_principal=4)
+```
+
+An evaluation waits for a slot within its `sandbox_timeout`, a sub-agent's runs on its parent's slot, and a slot stays taken until the tool calls made from it return. See `legion.evaluation_slots`.
 
 ## Development
 

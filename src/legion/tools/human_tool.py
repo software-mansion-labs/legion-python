@@ -30,7 +30,8 @@ class HumanTool(Tool):
     `ask` waits inside the code evaluation, so the agent's `sandbox_timeout`
     (60 seconds by default) still applies and stops the evaluation whatever
     this timeout says. Raise it, or set it to `None`, for agents that wait on
-    humans.
+    humans. The evaluation keeps its slot while it waits (see
+    `legion.evaluation_slots`).
 
     Left out when the agent is served over MCP, where an outside caller
     would write what your human reads as the agent's question.

@@ -18,6 +18,7 @@ import pytest
 from legion import sandbox as sandboxes
 from legion.sandbox import Evaluation, Limits, PythonSandbox, SandboxError
 from legion.tool import Tool
+from tests.support import wait_until
 
 sandbox = PythonSandbox()
 request_user: contextvars.ContextVar[str] = contextvars.ContextVar("request_user", default="nobody")
@@ -121,6 +122,39 @@ class EchoTool(Tool):
 
     def _hidden(self):
         return "hidden"
+
+
+class CountTool(Tool):
+    """Counts the calls that reach it."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def tick(self):
+        self.calls += 1
+        return self.calls
+
+    async def tick_later(self):
+        self.calls += 1
+        return self.calls
+
+
+class FlightTool(Tool):
+    """Holds every call at a gate and records how many were inside at once."""
+
+    def __init__(self) -> None:
+        self.inside = 0
+        self.most = 0
+        self.gate = asyncio.Event()
+
+    async def hold(self, index):
+        self.inside += 1
+        self.most = max(self.most, self.inside)
+        try:
+            await self.gate.wait()
+        finally:
+            self.inside -= 1
+        return index
 
 
 class PlannerAgent:
@@ -541,6 +575,74 @@ class TestLimits:
         assert await value_of("sum(range(1000))", timeout=None, max_memory=None) == 499500
 
 
+TOOL_CALL_LIMIT = (
+    "{label}: this execution reached its limit of {limit} tool calls; narrow the query, pass "
+    "a list to a function that takes one, or split the work across executions"
+)
+
+
+class TestToolCallLimit:
+    async def test_a_loop_of_tool_calls_stops_at_a_thousand_by_default(self):
+        tool = CountTool()
+        message = await error_of("while True:\n    CountTool.tick()", [tool], timeout=30)
+        error = TOOL_CALL_LIMIT.format(label="CountTool.tick", limit=1000)
+        assert f"RuntimeError: {error}" in message
+        assert tool.calls == 1000
+
+    async def test_the_calls_past_the_limit_never_reach_the_tool(self):
+        tool = CountTool()
+        code = (
+            "results = []\n"
+            "for index in range(5):\n"
+            "    try:\n"
+            "        results.append(CountTool.tick())\n"
+            "    except RuntimeError as error:\n"
+            "        results.append(str(error))\n"
+            "results"
+        )
+        refused = TOOL_CALL_LIMIT.format(label="CountTool.tick", limit=3)
+        assert await value_of(code, [tool], max_tool_calls=3) == [1, 2, 3, refused, refused]
+        assert tool.calls == 3
+
+    async def test_async_calls_count_when_they_are_made(self):
+        tool = CountTool()
+        code = (
+            "import asyncio\n"
+            "made = sorted(await asyncio.gather(CountTool.tick_later(), CountTool.tick_later()))\n"
+            "try:\n"
+            "    CountTool.tick_later()\n"
+            "except RuntimeError as error:\n"
+            "    refusal = str(error)\n"
+            "made, refusal"
+        )
+        refused = TOOL_CALL_LIMIT.format(label="CountTool.tick_later", limit=2)
+        assert await value_of(code, [tool], max_tool_calls=2) == ([1, 2], refused)
+        assert tool.calls == 2
+
+    async def test_sleeps_and_names_are_not_tool_calls(self):
+        code = (
+            "import asyncio\nimport time\n"
+            "for index in range(5):\n"
+            "    time.sleep(0)\n"
+            "    await asyncio.sleep(0)\n"
+            "    try:\n"
+            "        undefined_name\n"
+            "    except NameError:\n"
+            "        pass\n"
+            "CountTool.tick()"
+        )
+        assert await value_of(code, [CountTool()], max_tool_calls=1) == 1
+
+    async def test_a_limit_of_zero_refuses_every_call(self):
+        tool = CountTool()
+        message = await error_of("CountTool.tick()", [tool], max_tool_calls=0)
+        assert TOOL_CALL_LIMIT.format(label="CountTool.tick", limit=0) in message
+        assert tool.calls == 0
+
+    async def test_a_limit_past_what_the_interpreter_counts_to_still_runs(self):
+        assert await value_of("CountTool.tick()", [CountTool()], max_tool_calls=sys.maxsize) == 1
+
+
 class TestAsyncTools:
     async def test_async_tools_are_awaited_at_the_top_level(self):
         assert await value_of("await EchoTool.slow(0.01)", [EchoTool()]) == 0.01
@@ -568,6 +670,18 @@ class TestAsyncTools:
         code = "EchoTool.user(), await EchoTool.user_later()"
         assert await value_of(code, [EchoTool()]) == ("alice", "alice")
         assert "alice" not in str(await value_of("[*locals()]", [EchoTool()]))
+
+    async def test_at_most_32_async_calls_run_at_once_and_every_one_finishes(self):
+        tool = FlightTool()
+        code = (
+            "import asyncio\n"
+            "await asyncio.gather(*[FlightTool.hold(index) for index in range(200)])"
+        )
+        evaluation = asyncio.create_task(value_of(code, [tool], timeout=30))
+        await wait_until(lambda: tool.inside == 32)
+        tool.gate.set()
+        assert await asyncio.wait_for(evaluation, 30) == list(range(200))
+        assert tool.most == 32
 
     async def test_evaluations_run_concurrently(self):
         results = await asyncio.gather(
@@ -612,7 +726,9 @@ class TestHostileShapes:
 
     async def test_many_tool_calls_in_one_evaluation_work(self):
         code = "total = 0\nfor index in range(3000):\n    total = EchoTool.add(total, index)\ntotal"
-        assert await value_of(code, [EchoTool()], timeout=30) == sum(range(3000))
+        assert await value_of(code, [EchoTool()], timeout=30, max_tool_calls=None) == sum(
+            range(3000)
+        )
 
     async def test_async_calls_left_pending_are_capped_in_number(self, monkeypatch):
         monkeypatch.setattr(sandboxes, "_MAX_PENDING_CALLS", 5)

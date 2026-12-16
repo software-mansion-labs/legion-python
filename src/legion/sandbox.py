@@ -11,7 +11,11 @@ crashes the interpreter is stopped without touching the application.
 
 Tool methods run in the application, on behalf of the script: its call
 arrives as a message, the method runs with the caller's context variables,
-and plain data goes back.
+and plain data goes back. One execution makes at most `max_tool_calls` tool
+calls, 1,000 by default: the call past them raises `RuntimeError` in the
+code without reaching the tool, and so does every call after it. At most 32
+`async` calls run at once; the code may await more, and the rest start as
+those finish.
 
 To add another language, implement `Sandbox` and select it with the
 `sandbox` config key.
@@ -53,14 +57,21 @@ from pydantic_monty import (
     MontySyntaxError,
 )
 
+from . import evaluation_slots
 from .tool import Tool, functions, name_of
 
 MAX_CODE_BYTES = 64 * 1024
 DEFAULT_MAX_MEMORY = 256_000_000
+DEFAULT_MAX_TOOL_CALLS = 1_000
 
 _MAX_OUTPUT_CHARACTERS = 1_000_000
-_MAX_HOST_CALLS = 100_000
+# Monty counts every request the code makes of the host, and its count cannot
+# be lifted. A tool call makes at most two, the call and the await that
+# collects it; sleeps, awaits and undefined names get this many besides.
+_MAX_OTHER_SUSPENSIONS = 100_000
+_MAX_SUSPENSIONS = 2**64 - 1
 _MAX_PENDING_CALLS = 1_000
+_MAX_CALLS_IN_FLIGHT = 32
 _KILL_GRACE_SECONDS = 5.0
 _LIST_NAMES = "[*locals()]"
 _logger = logging.getLogger("legion")
@@ -80,6 +91,10 @@ class Limits:
     max_memory: int | None = DEFAULT_MAX_MEMORY
     """Bytes the code may allocate, and that the arguments of its pending
     `async` tool calls may hold on the host."""
+
+    max_tool_calls: int | None = DEFAULT_MAX_TOOL_CALLS
+    """Tool calls the code may make. The call past them raises `RuntimeError`
+    in the code without reaching the tool, and so does every call after it."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +147,10 @@ class Sandbox(Protocol):
         tool. Enforcing `limits` is the sandbox's job. Raise `SandboxError`
         when the code fails or a limit is exceeded; the bindings given stand
         in that case.
+
+        Run every tool call between `legion.evaluation_slots.tool_call_started`
+        and the call of the function it returns, so a call that outlives the
+        evaluation keeps its slot taken.
         """
         ...
 
@@ -187,13 +206,21 @@ class PythonSandbox:
         output = _Output()
         state = bindings.get("state") if isinstance(bindings, Mapping) else None
 
-        monty_limits: dict[str, Any] = {"max_suspensions": _MAX_HOST_CALLS}
+        monty_limits: dict[str, Any] = {"max_suspensions": _MAX_SUSPENSIONS}
+        if limits.max_tool_calls is not None:
+            suspensions = _MAX_OTHER_SUSPENSIONS + 2 * limits.max_tool_calls
+            monty_limits["max_suspensions"] = min(suspensions, _MAX_SUSPENSIONS)
         if limits.timeout is not None:
             monty_limits["max_feed_duration_secs"] = limits.timeout
         if limits.max_memory is not None:
             monty_limits["max_memory"] = limits.max_memory
         kill_after = None if limits.timeout is None else limits.timeout + _KILL_GRACE_SECONDS
-        drive = functools.partial(_drive, by_id=by_id, max_pending_bytes=limits.max_memory)
+        drive = functools.partial(
+            _drive,
+            by_id=by_id,
+            max_pending_bytes=limits.max_memory,
+            max_tool_calls=limits.max_tool_calls,
+        )
 
         deadline = asyncio.timeout(limits.timeout)
         try:
@@ -297,23 +324,46 @@ class _Output:
 
 
 async def _drive(
-    snapshot: Any, *, by_id: Mapping[uuid.UUID, Tool | type], max_pending_bytes: int | None
+    snapshot: Any,
+    *,
+    by_id: Mapping[uuid.UUID, Tool | type],
+    max_pending_bytes: int | None,
+    max_tool_calls: int | None,
 ) -> Any:
     """Answers the code's requests until it completes, and returns its value.
 
     Monty hands control back at every call that leaves the interpreter. A
     plain tool method is run and answered on the spot. An `async` one is
     answered with a future and runs once the code awaits it, as a coroutine
-    would, so the code can gather several. Calls the code has not awaited
-    yet hold their arguments on the host, so there may be at most
-    `_MAX_PENDING_CALLS` of them, holding at most `max_pending_bytes`.
-    Everything the operating system would serve - files, the environment,
-    imports from disk - is refused.
+    would, so the code can gather several, at most `_MAX_CALLS_IN_FLIGHT` of
+    them at once. Calls the code has not awaited yet hold their arguments on
+    the host, so there may be at most `_MAX_PENDING_CALLS` of them, holding
+    at most `max_pending_bytes`. Past `max_tool_calls` tool calls, every call
+    raises without reaching its tool. Everything the operating system would
+    serve - files, the environment, imports from disk - is refused.
     """
     unstarted: dict[int, Callable[[], Awaitable[Any]]] = {}
     running: dict[int, asyncio.Future[Any]] = {}
+    sleeps: set[int] = set()
     held: dict[int, int] = {}
     held_bytes = 0
+    tool_calls = 0
+
+    def start(awaited: Sequence[int]) -> None:
+        in_flight = sum(
+            1 for call_id, task in running.items() if call_id not in sleeps and not task.done()
+        )
+        for call_id in awaited:
+            if call_id not in unstarted:
+                continue
+            if call_id not in sleeps:
+                if in_flight >= _MAX_CALLS_IN_FLIGHT:
+                    continue
+                in_flight += 1
+            # Settled inside its own task: a task that ends in SystemExit
+            # re-raises it out of the event loop.
+            call = unstarted.pop(call_id)()
+            running[call_id] = asyncio.ensure_future(_settled(call))
 
     async def pending(call_id: int, call: Callable[[], Awaitable[Any]], size: int) -> Any:
         nonlocal held_bytes
@@ -334,24 +384,24 @@ async def _drive(
         while not isinstance(snapshot, MontyComplete):
             if isinstance(snapshot, AsyncFutureSnapshot):
                 awaited = list(snapshot.pending_call_ids)
-                for call_id in awaited:
-                    if call_id in unstarted:
-                        # Settled inside its own task: a task that ends in
-                        # SystemExit re-raises it out of the event loop.
-                        call = unstarted.pop(call_id)()
-                        running[call_id] = asyncio.ensure_future(_settled(call))
-                waiting = [running[call_id] for call_id in awaited if call_id in running]
-                if len(waiting) < len(awaited) or not waiting:
+                if not awaited or any(
+                    call_id not in unstarted and call_id not in running for call_id in awaited
+                ):
                     raise SandboxError(
                         "the code awaited a call made in an earlier execution; "
                         "a call must be awaited in the execution that makes it"
                     )
-                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-                settled: dict[int, Any] = {
-                    call_id: running.pop(call_id).result()
-                    for call_id in awaited
-                    if running[call_id].done()
-                }
+                while True:
+                    start(awaited)
+                    settled: dict[int, Any] = {
+                        call_id: running.pop(call_id).result()
+                        for call_id in awaited
+                        if call_id in running and running[call_id].done()
+                    }
+                    if settled:
+                        break
+                    unfinished = [task for task in running.values() if not task.done()]
+                    await asyncio.wait(unfinished, return_when=asyncio.FIRST_COMPLETED)
                 for call_id in settled:
                     held_bytes -= held.pop(call_id, 0)
                 snapshot = await snapshot.resume(settled)
@@ -366,6 +416,7 @@ async def _drive(
                     snapshot = await snapshot.resume({"return_value": None})
                 elif operation == "system.async_sleep":
                     sleep = functools.partial(asyncio.sleep, seconds)
+                    sleeps.add(snapshot.call_id)
                     snapshot = await pending(snapshot.call_id, sleep, 0)
                 else:
                     snapshot = await snapshot.resume_not_handled()
@@ -373,8 +424,6 @@ async def _drive(
                 target = by_id.get(snapshot.object_id)  # type: ignore[arg-type]
                 name = str(snapshot.function_name)
                 function = functions(target).get(name) if isinstance(target, Tool) else None
-                arguments = _from_sandbox(list(snapshot.args), references=True)
-                keywords = _from_sandbox(dict(snapshot.kwargs), references=True)
                 label = f"{name_of(target)}.{name}"
                 if snapshot.object_id is None:
                     error: Exception = NameError(f"name '{name}' is not defined")
@@ -383,13 +432,24 @@ async def _drive(
                     owner = name_of(target) if target is not None else "object"
                     error = AttributeError(f"'{owner}' object has no attribute '{name}'")
                     snapshot = await snapshot.resume({"exception": error})
-                elif inspect.iscoroutinefunction(function):
-                    call = functools.partial(_call, function, label, arguments, keywords)
-                    size = _size(arguments) + _size(keywords)
-                    snapshot = await pending(snapshot.call_id, call, size)
+                elif max_tool_calls is not None and tool_calls >= max_tool_calls:
+                    error = RuntimeError(
+                        f"{label}: this execution reached its limit of {max_tool_calls} tool "
+                        "calls; narrow the query, pass a list to a function that takes one, "
+                        "or split the work across executions"
+                    )
+                    snapshot = await snapshot.resume({"exception": error})
                 else:
-                    call = _call(function, label, arguments, keywords)
-                    snapshot = await snapshot.resume(await _settled(call))
+                    tool_calls += 1
+                    arguments = _from_sandbox(list(snapshot.args), references=True)
+                    keywords = _from_sandbox(dict(snapshot.kwargs), references=True)
+                    if inspect.iscoroutinefunction(function):
+                        call = functools.partial(_call, function, label, arguments, keywords)
+                        size = _size(arguments) + _size(keywords)
+                        snapshot = await pending(snapshot.call_id, call, size)
+                    else:
+                        call = _call(function, label, arguments, keywords)
+                        snapshot = await snapshot.resume(await _settled(call))
         return snapshot.output
     finally:
         for task in running.values():
@@ -402,11 +462,23 @@ async def _call(function: Any, label: str, arguments: list[Any], keywords: dict[
     except TypeError as error:
         raise TypeError(f"{label}() {error}") from None
 
+    finished = evaluation_slots.tool_call_started(label)
     if inspect.iscoroutinefunction(function):
-        result = await function(*arguments, **keywords)
+        try:
+            result = await function(*arguments, **keywords)
+        finally:
+            finished()
     else:
         call = functools.partial(contextvars.copy_context().run, function, *arguments, **keywords)
-        result = await asyncio.get_running_loop().run_in_executor(_TOOL_THREADS, call)
+        try:
+            thread = _TOOL_THREADS.submit(call)
+        except BaseException:
+            finished()
+            raise
+        # The thread runs on when the evaluation stops awaiting it, so the
+        # call ends only when the thread returns.
+        thread.add_done_callback(lambda _thread: finished())
+        result = await asyncio.wrap_future(thread)
     return _to_sandbox(result)
 
 
