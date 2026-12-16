@@ -257,6 +257,7 @@ class TestConfigValidation:
             ("max_iterations", [0, -1, True, 2.0]),
             ("max_retries", [-1, None]),
             ("sandbox_max_memory", [0]),
+            ("sandbox_max_tool_calls", [-1, 1.5, True, "10"]),
             ("tool_docs", ["ondemand"]),
             ("binding_scope", ["forever"]),
         ],
@@ -273,6 +274,8 @@ class TestConfigValidation:
             {"max_sub_agents": 0},
             {"max_retries": 0},
             {"max_iterations": 1},
+            {"sandbox_max_tool_calls": 0},
+            {"sandbox_max_tool_calls": None},
         ):
             agent = await legion.start(MathAgent, **options)
             await agent.stop()
@@ -645,6 +648,17 @@ class TestEval:
         assert (first["evals"], first["message_index"]) == (1, 0)
         assert (second["evals"], second["message_index"]) == (1, 2)
         assert "total_tokens" not in first
+
+    async def test_code_past_the_agents_tool_call_limit_fails(self):
+        agent = await legion.start(MathAgent, sandbox_max_tool_calls=2)
+        assert "```\n[982, 983]\n```" in await agent.eval(
+            "[MathTool.random_add(index, 0) for index in range(2)]"
+        )
+        with pytest.raises(
+            EvalError,
+            match=r"MathTool\.random_add: this execution reached its limit of 2 tool calls; narrow",
+        ):
+            await agent.eval("[MathTool.random_add(index, 0) for index in range(3)]")
 
     async def test_a_failed_eval_keeps_the_variables_as_they_were(self):
         agent = await legion.start(MathAgent)

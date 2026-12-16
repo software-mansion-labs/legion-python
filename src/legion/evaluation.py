@@ -3,8 +3,8 @@
 The single path through which any driver - the executor's loop, an MCP
 `repl` call, `Agent.eval` - runs code in an agent's sandbox. It composes
 what the agent's config asks for: the eval guard's review, the evaluation
-itself under the configured limits, and the size check of the variables the
-code leaves behind.
+itself on one of the process's evaluation slots and under the configured
+limits, and the size check of the variables the code leaves behind.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import _codec, guard, telemetry
+from . import _codec, evaluation_slots, guard, telemetry
 from .errors import EvalError
 from .messages import truncate
 from .sandbox import Evaluation, Limits, SandboxError
@@ -55,14 +55,21 @@ def tools_of(agent: Agent, excluded: Sequence[Tool] = ()) -> tuple[Tool, ...]:
 
 
 async def run(
-    agent: Agent, code: str, bindings: Any, *, action: str, excluded: Sequence[Tool] = ()
+    agent: Agent,
+    code: str,
+    bindings: Any,
+    *,
+    action: str,
+    excluded: Sequence[Tool] = (),
+    claim: evaluation_slots.Claim | None = None,
 ) -> Evaluation:
-    """Evaluates `code` for `agent` over `bindings`.
+    """Evaluates `code` for `agent` over `bindings`, on a slot taken as `claim` says.
 
-    Raises `EvalError` when the guard refuses the code, the evaluation fails,
-    or the variables it leaves behind would exceed `max_bindings_bytes`; the
-    bindings given stand in that case, as after any error, and the sub-agents
-    the code started are stopped, since their ids went with its variables.
+    Raises `EvalError` when the guard refuses the code, no evaluation slot
+    frees up in time, the evaluation fails, or the variables it leaves behind
+    would exceed `max_bindings_bytes`; the bindings given stand in that case,
+    as after any error, and the sub-agents the code started are stopped,
+    since their ids went with its variables.
     """
     tools = tools_of(agent, excluded)
     references = [reference for tool in tools for reference in tool.references()]
@@ -73,7 +80,7 @@ async def run(
     try:
         with telemetry.span("legion.sandbox.eval", {"agent": type(agent), "code": code}) as stop:
             try:
-                outcome = await _guarded(agent, code, bindings, tools, references)
+                outcome = await _guarded(agent, code, bindings, tools, references, claim)
             except EvalError as error:
                 # Reported as a finished span: failing code is an outcome, not a fault.
                 outcome = error
@@ -90,7 +97,12 @@ async def run(
 
 
 async def _guarded(
-    agent: Agent, code: str, bindings: Any, tools: Sequence[Tool], references: Sequence[type]
+    agent: Agent,
+    code: str,
+    bindings: Any,
+    tools: Sequence[Tool],
+    references: Sequence[type],
+    claim: evaluation_slots.Claim | None,
 ) -> Evaluation:
     config = agent.effective_config
     context = guard.GuardContext(type(agent), agent.agent_id, tools)
@@ -98,11 +110,16 @@ async def _guarded(
     if isinstance(verdict, guard.Deny):
         raise EvalError(f"refused by {type(config.eval_guard).__name__}: {verdict.reason}")
 
-    limits = Limits(timeout=config.sandbox_timeout, max_memory=config.sandbox_max_memory)
-    try:
-        evaluation = await config.sandbox.execute(code, [*tools, *references], bindings, limits)
-    except SandboxError as error:
-        raise EvalError(str(error)) from None
+    async with evaluation_slots.slot_for(agent, config.sandbox_timeout, claim) as timeout:
+        limits = Limits(
+            timeout=timeout,
+            max_memory=config.sandbox_max_memory,
+            max_tool_calls=config.sandbox_max_tool_calls,
+        )
+        try:
+            evaluation = await config.sandbox.execute(code, [*tools, *references], bindings, limits)
+        except SandboxError as error:
+            raise EvalError(str(error)) from None
 
     _check_bindings_size(evaluation.bindings, config)
     return evaluation

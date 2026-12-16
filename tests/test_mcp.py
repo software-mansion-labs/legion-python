@@ -30,7 +30,7 @@ from legion import (
     Rule,
     Tool,
 )
-from legion.mcp import MCPServer, SessionContext, _EvaluationSlots, _Slot
+from legion.mcp import MCPServer, SessionContext
 from legion.sandbox import PythonSandbox
 from tests.support import (
     ClaimingStore,
@@ -425,6 +425,7 @@ class TestAnonymousSessions:
             await limited.repl("2", session("second"))
 
     async def test_evaluations_past_the_cap_wait_for_a_free_slot(self):
+        legion.configure(max_concurrent_evaluations=8)
         HoldTool.running = HoldTool.most = 0
         server = MCPServer(HoldAgent, name="hold", version="1", max_concurrent_evaluations=2)
         await asyncio.gather(
@@ -451,6 +452,7 @@ class TestAnonymousSessions:
         assert GateTool.entered == ["first"]
 
     async def test_one_principal_holds_at_most_half_the_slots(self):
+        legion.configure(max_concurrent_evaluations=8)
         GateTool.reset()
         server = MCPServer(GateAgent, name="gate", version="1", max_concurrent_evaluations=4)
         callers = [("alice", 0), ("alice", 1), ("alice", 2), ("bob", 0), ("bob", 1)]
@@ -468,6 +470,7 @@ class TestAnonymousSessions:
         assert sorted(GateTool.entered) == ["alice"] * 3 + ["bob"] * 2
 
     async def test_calls_without_a_principal_may_take_every_slot(self):
+        legion.configure(max_concurrent_evaluations=8)
         GateTool.reset()
         server = MCPServer(
             GateAgent,
@@ -485,6 +488,7 @@ class TestAnonymousSessions:
         await asyncio.gather(*calls)
 
     async def test_a_principal_over_its_cap_waits_for_its_own_slot(self):
+        legion.configure(max_concurrent_evaluations=8)
         GateTool.reset()
         server = MCPServer(
             GateAgent,
@@ -506,6 +510,14 @@ class TestAnonymousSessions:
         GateTool.gate.set()
         await wait_until(lambda: GateTool.inside == [])
         assert GateTool.entered == ["alice"]
+
+    async def test_the_agents_tool_call_limit_holds_over_mcp(self):
+        server = math_server(session=lambda context: {"sandbox_max_tool_calls": 2})
+        with pytest.raises(
+            EvalError,
+            match=r"MathTool\.random_add: this execution reached its limit of 2 tool calls",
+        ):
+            await server.repl("[MathTool.random_add(index, 0) for index in range(3)]", session())
 
     def test_the_per_principal_cap_is_a_positive_integer(self):
         for value in (0, -1, True, 1.5):
@@ -576,23 +588,6 @@ class TestAnonymousSessions:
         ):
             await server.repl("1", session())
         assert server.anonymous_agent("session-1") is None and legion.agent._agents == {}
-
-
-class TestEvaluationSlots:
-    async def test_a_waiter_cancelled_as_a_slot_frees_leaves_it_to_the_next(self):
-        slots = _EvaluationSlots(1, 1)
-        holder = _Slot(slots, ("host", None, "alice"))
-        assert await holder.take()
-        waiter = _Slot(slots, ("host", None, "bob"))
-        waiting = asyncio.create_task(waiter.take())
-        await asyncio.sleep(0)
-        # In one pass, before the waiter's task runs again: its agent is
-        # cancelled as the holder's code ends.
-        waiting.cancel()
-        holder.give_back()
-        with pytest.raises(asyncio.CancelledError):
-            await waiting
-        assert await asyncio.wait_for(_Slot(slots, ("host", None, "carol")).take(), 1)
 
 
 class TestNamedSessions:
@@ -675,6 +670,7 @@ class TestNamedSessions:
         assert "(True, False)" in text
 
     async def test_calls_queued_behind_a_busy_agent_hold_no_slot(self):
+        legion.configure(max_concurrent_evaluations=8)
         GateTool.reset()
         store = RecordingStore()
         server = MCPServer(

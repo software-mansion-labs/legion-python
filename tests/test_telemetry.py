@@ -123,3 +123,19 @@ async def test_the_default_logger_can_be_narrowed(model, caplog):
         await legion.execute(MathAgent, "go")
     assert "llm.start" in caplog.text and "llm.stop" in caplog.text
     assert "message.start" not in caplog.text and "agent.started" not in caplog.text
+
+
+def test_the_default_logger_warns_of_tool_calls_still_running(caplog):
+    telemetry.attach_default_logger(events=["sandbox"])
+    with caplog.at_level(logging.INFO, logger="legion"):
+        telemetry.emit(
+            "legion.sandbox.tool_calls_overdue",
+            {"tool_calls": 3},
+            {"agent": MathAgent, "running": {"MathTool.random_add": 2, "MathTool.slow": 1}},
+        )
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert (
+        "sandbox.tool_calls_overdue MathAgent MathTool.random_add=2 MathTool.slow=1"
+        in record.getMessage()
+    )

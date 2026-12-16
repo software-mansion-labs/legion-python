@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from .sandbox import DEFAULT_MAX_MEMORY, PythonSandbox, Sandbox
+from .sandbox import DEFAULT_MAX_MEMORY, DEFAULT_MAX_TOOL_CALLS, PythonSandbox, Sandbox
 
 if TYPE_CHECKING:
     from .guard import EvalGuard
@@ -47,6 +47,10 @@ class Config:
 
     sandbox_max_memory: int | None = DEFAULT_MAX_MEMORY
     """Bytes the code of one execution may allocate before it is stopped."""
+
+    sandbox_max_tool_calls: int | None = DEFAULT_MAX_TOOL_CALLS
+    """Tool calls the code of one execution may make. The call past them raises
+    in the code without reaching the tool, and so does every call after it."""
 
     eval_guard: EvalGuard | None = None
     """Vets generated code before it runs; see `legion.guard`."""
@@ -102,6 +106,8 @@ class Settings:
     track_usage: bool = True
     rate_limiter: RateLimiter | None = None
     default_policy: Policy | None = None
+    max_concurrent_evaluations: int | None = None
+    max_evaluations_per_principal: int | None = None
 
 
 settings = Settings()
@@ -115,6 +121,8 @@ def configure(
     track_usage: bool = _UNSET,
     rate_limiter: RateLimiter | None = _UNSET,
     default_policy: Policy | None = _UNSET,
+    max_concurrent_evaluations: int | None = _UNSET,
+    max_evaluations_per_principal: int | None = _UNSET,
     **config: Any,
 ) -> None:
     """Sets defaults for every agent started afterwards in this process.
@@ -126,11 +134,21 @@ def configure(
     - `track_usage` - whether token and evaluation usage is recorded (default `True`)
     - `rate_limiter`, `default_policy` - the limiter rules are enforced by, and
       the policy of rules given without one; see `legion.rate_limiter`
+    - `max_concurrent_evaluations` - evaluations the process runs at once
+      (default: one per CPU), and `max_evaluations_per_principal`, how many
+      of them one principal runs at once (default: half, at least 1); see
+      `legion.evaluation_slots`. `None` restores the default
 
     Each call replaces only what it names.
     """
     _reject_unknown(config, "configure()")
     validate(dataclasses.replace(Config(), **{**settings.config, **config}))
+    for name, value in (
+        ("max_concurrent_evaluations", max_concurrent_evaluations),
+        ("max_evaluations_per_principal", max_evaluations_per_principal),
+    ):
+        if value is not _UNSET and value is not None and not _is_positive_integer(value):
+            raise ValueError(f"expected {name} to be a positive integer or None, got: {value!r}")
     settings.config.update(config)
     if store is not _UNSET:
         settings.store = store
@@ -140,6 +158,10 @@ def configure(
         settings.rate_limiter = rate_limiter
     if default_policy is not _UNSET:
         settings.default_policy = default_policy
+    if max_concurrent_evaluations is not _UNSET:
+        settings.max_concurrent_evaluations = max_concurrent_evaluations
+    if max_evaluations_per_principal is not _UNSET:
+        settings.max_evaluations_per_principal = max_evaluations_per_principal
 
 
 def resolve(agent_config: Mapping[str, Any], overrides: Mapping[str, Any]) -> Config:
@@ -172,6 +194,12 @@ def validate(config: Config) -> None:
             "expected sandbox_max_memory to be a positive number of bytes, or None to lift the "
             f"limit, got: {config.sandbox_max_memory!r}"
         )
+    value = config.sandbox_max_tool_calls
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+        raise ValueError(
+            "expected sandbox_max_tool_calls to be a non-negative integer, or None to lift the "
+            f"limit, got: {value!r}"
+        )
     if config.tool_docs not in (None, "inline", "on_demand"):
         raise ValueError(
             f'expected tool_docs to be "inline" or "on_demand", got: {config.tool_docs!r}'
@@ -185,6 +213,10 @@ def validate(config: Config) -> None:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_positive_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
 def _reject_unknown(given: Mapping[str, Any], where: str) -> None:

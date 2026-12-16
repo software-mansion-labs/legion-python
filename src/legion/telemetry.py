@@ -31,6 +31,11 @@ Single events
   - `legion.eval_guard.denied` - metadata `agent`, `guard`, `code`, `reason`
   - `legion.rate_limit.exceeded` - metadata `agent`, `identity`, `policy`,
     `usage`, `violations`
+  - `legion.sandbox.tool_calls_overdue` - once per evaluation whose tool
+    calls still run `sandbox_timeout` seconds after it ended, holding its
+    evaluation slot (see `legion.evaluation_slots`). Measures `tool_calls`,
+    how many still run; metadata `agent` and `running`, as
+    `{"OrdersTool.track": 2}`
 """
 
 from __future__ import annotations
@@ -47,15 +52,16 @@ _logger = logging.getLogger("legion")
 _handlers: dict[str, tuple[frozenset[str], Handler]] = {}
 
 _DEFAULT_LOGGER = "legion-default-logger"
+_OVERDUE = "legion.sandbox.tool_calls_overdue"
 _CATEGORIES = {
     "agent": ["legion.agent.started", "legion.agent.stopped"],
     "message": ["legion.agent.message"],
     "iteration": ["legion.iteration"],
     "llm": ["legion.llm.request"],
-    "sandbox": ["legion.sandbox.eval"],
+    "sandbox": ["legion.sandbox.eval", _OVERDUE],
     "mcp": ["legion.mcp.call"],
 }
-_LIFECYCLE = {"agent"}
+_SINGLE_EVENTS = {"legion.agent.started", "legion.agent.stopped", _OVERDUE}
 
 Category = Literal["agent", "message", "iteration", "llm", "sandbox", "mcp"]
 
@@ -114,14 +120,16 @@ def attach_default_logger(
     names: list[str] = []
     for category in categories:
         for name in _CATEGORIES[category]:
-            if category in _LIFECYCLE:
+            if name in _SINGLE_EVENTS:
                 names.append(name)
             else:
                 names.extend(f"{name}.{phase}" for phase in ("start", "stop", "exception"))
 
     def log(event: str, measurements: dict[str, Any], metadata: dict[str, Any]) -> None:
         line = _describe(event, measurements, metadata)
-        failed = event.endswith(".exception") or metadata.get("success") is False
+        failed = (
+            event.endswith(".exception") or metadata.get("success") is False or event == _OVERDUE
+        )
         marker = "|>" if metadata.get("parent_agent_id") else "| "
         _logger.log(
             logging.WARNING if failed else level,
@@ -184,4 +192,7 @@ def _describe(event: str, measurements: dict[str, Any], metadata: dict[str, Any]
         if metadata.get("success"):
             return f"    {name} ok{took}"
         return f"    {name} error{took}\n      {metadata.get('error')}"
+    if name == "sandbox.tool_calls_overdue":
+        running = " ".join(f"{label}={calls}" for label, calls in metadata["running"].items())
+        return f"    {name} {agent} {running}"
     return f"{name} {agent}".rstrip()
