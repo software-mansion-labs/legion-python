@@ -16,8 +16,8 @@ from tests.conftest import run_code
 from tests.support import wait_until
 
 DID_NOT_RUN = (
-    "evaluation timed out after {timeout} seconds waiting for the host, which runs as many "
-    "evaluations as it may; it did not run, so try again"
+    "evaluation timed out after {timeout} seconds waiting for a free evaluation slot; "
+    "the code did not run, so try again"
 )
 
 

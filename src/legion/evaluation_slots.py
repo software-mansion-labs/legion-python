@@ -33,8 +33,9 @@ served, except that one whose principal already runs as many as it may does
 not hold up those behind it. The wait counts against its `sandbox_timeout`:
 the code gets what is left of it. When no slot frees up in time, the code
 does not run and the evaluation fails with "evaluation timed out after N
-seconds waiting for the host, which runs as many evaluations as it may; it
-did not run, so try again".
+seconds waiting for a free evaluation slot; the code did not run, so try
+again". It still counts towards a `max_evals` rate limit, like any
+evaluation that fails.
 
 ## Tool calls hold the slot
 
@@ -365,8 +366,8 @@ async def _take(
     if not waiter.granted.done() or (remaining is not None and remaining <= 0):
         pool.abandon(waiter)
         raise EvalError(
-            f"evaluation timed out after {timeout:g} seconds waiting for the host, which runs "
-            "as many evaluations as it may; it did not run, so try again"
+            f"evaluation timed out after {timeout:g} seconds waiting for a free evaluation "
+            "slot; the code did not run, so try again"
         )
     return waiter.granted.result(), remaining
 
